@@ -1,0 +1,390 @@
+diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
+index 99580f4..c6d2dd3 100644
+--- a/crates/metal2vulkan-runtime/src/alias.rs
++++ b/crates/metal2vulkan-runtime/src/alias.rs
+@@ -277,12 +277,14 @@ impl Drop for Placement {
+     }
+ }
+ 
+-/// Of the uses `uses` of resources, the ones of placements that take part, with their accesses:
+-/// the uses a command's marks and moves look at. Empty, and nothing allocated, where none does.
++/// Of the uses `uses` of resources, the ones of heap placements, with their accesses:
++/// the uses a command's marks and moves look at, including placements not yet linked whose
++/// bytes a later `makeAliasable` / automatic-heap allocation in the same command buffer may
++/// overlap. Empty, and nothing allocated, where none is a heap placement.
+ pub(crate) fn uses<'a>(
+     uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
+ ) -> Vec<(&'a Arc<Placement>, Access)> {
+-    uses.filter_map(|(place, access)| Some((place.filter(|p| p.linked())?, access)))
++    uses.filter_map(|(place, access)| Some((place?, access)))
+         .collect()
+ }
+ 
+@@ -302,11 +304,13 @@ struct Mark {
+     /// Held so its address names no other placement while the mark lives.
+     _place: Weak<Placement>,
+     state: State,
++    /// Written at least once in this command buffer, even before an overlapping alias existed.
++    written: bool,
+     /// The segment, from 1, whose commands last read it; 0 where none did.
+     read: usize,
+ }
+ 
+-/// What a command buffer's commands did to the linked placements they touched, by placement's
++/// What a command buffer's commands did to the heap placements they touched, by placement's
+ /// address. Its hasher takes no seed, so a command buffer that touches none makes nothing.
+ #[derive(Default)]
+ pub(crate) struct Marks {
+@@ -318,6 +322,7 @@ impl Marks {
+         self.marks.entry(key).or_insert_with(|| Mark {
+             _place: place(),
+             state: State::Untouched,
++            written: false,
+             read: 0,
+         })
+     }
+@@ -328,7 +333,27 @@ impl Marks {
+             .map_or(State::Untouched, |mark| mark.state)
+     }
+ 
+-    /// For a command whose uses of linked placements are `uses`, in segment `segment` (from 0):
++    fn effective_state(&self, place: &Placement) -> State {
++        let own = self.state(place);
++        if own != State::Untouched {
++            return own;
++        }
++        // A placement created mid-command-buffer over bytes an earlier command already wrote
++        // (e.g. MPSTemporaryImage makeAliasable reuse) missed that write's link walk: it owes
++        // an in-place move before its own write, not a check at the segment's head.
++        let alias_written = lock(&place.links).all().any(|link| {
++            self.marks
++                .get(&(link.place.as_ptr() as usize))
++                .is_some_and(|mark| mark.written)
++        });
++        if alias_written {
++            State::Stale
++        } else {
++            State::Untouched
++        }
++    }
++
++    /// For a command whose uses of heap placements are `uses`, in segment `segment` (from 0):
+     /// whether a check it adds must go at the head of a segment of its own, a link of the
+     /// placement checked having been read in this one.
+     pub(crate) fn splits(&self, uses: &[(&Arc<Placement>, Access)], segment: usize) -> bool {
+@@ -337,8 +362,8 @@ impl Marks {
+                 .is_some_and(|mark| mark.read == segment + 1)
+         };
+         (uses.iter())
+-            .filter(|(place, access)| access.writes() && place.moved.is_some())
+-            .filter(|(place, _)| self.state(place) == State::Untouched)
++            .filter(|(place, access)| place.linked() && access.writes() && place.moved.is_some())
++            .filter(|(place, _)| self.effective_state(place) == State::Untouched)
+             .any(|(place, _)| lock(&place.links).all().any(read_here))
+     }
+ 
+@@ -349,14 +374,17 @@ impl Marks {
+         &mut self,
+         uses: &[(&Arc<Placement>, Access)],
+         segment: usize,
+-        part: &mut Aliased,
++        part: &mut Option<Box<Aliased>>,
+     ) -> Vec<vk::ImageMemoryBarrier2<'static>> {
+         let mut moves: Vec<vk::ImageMemoryBarrier2<'static>> = Vec::new();
+-        for (place, _) in uses.iter().filter(|(_, access)| access.writes()) {
++        for (place, _) in uses
++            .iter()
++            .filter(|(place, access)| place.linked() && access.writes())
++        {
+             let Some(moved) = place.moved else {
+                 continue;
+             };
+-            match self.state(place) {
++            match self.effective_state(place) {
+                 State::Fresh => {}
+                 State::Stale => {
+                     if !moves.iter().any(|m| m.image == moved.image) {
+@@ -364,6 +392,7 @@ impl Marks {
+                     }
+                 }
+                 State::Untouched => {
++                    let part = part.get_or_insert_with(Box::default);
+                     if !part.checks.iter().any(|p| Arc::ptr_eq(p, place)) {
+                         part.checks.push(Arc::clone(place));
+                     }
+@@ -371,13 +400,25 @@ impl Marks {
+             }
+         }
+         for (place, access) in uses {
+-            if access.writes() && self.state(place) != State::Fresh {
+-                self.mark(place.key(), || Arc::downgrade(place)).state = State::Fresh;
+-                for link in lock(&place.links).textures.iter() {
+-                    let key = link.place.as_ptr() as usize;
+-                    self.mark(key, || link.place.clone()).state = State::Stale;
++            if access.writes() {
++                if !place.linked() {
++                    let mark = self.mark(place.key(), || Arc::downgrade(place));
++                    mark.state = State::Fresh;
++                    mark.written = true;
++                } else if self.effective_state(place) != State::Fresh {
++                    let mark = self.mark(place.key(), || Arc::downgrade(place));
++                    mark.state = State::Fresh;
++                    mark.written = true;
++                    for link in lock(&place.links).textures.iter() {
++                        let key = link.place.as_ptr() as usize;
++                        self.mark(key, || link.place.clone()).state = State::Stale;
++                    }
++                    part.get_or_insert_with(Box::default)
++                        .writes
++                        .push(Arc::clone(place));
++                } else {
++                    self.mark(place.key(), || Arc::downgrade(place)).written = true;
+                 }
+-                part.writes.push(Arc::clone(place));
+             }
+             if access.reads() {
+                 self.mark(place.key(), || Arc::downgrade(place)).read = segment + 1;
+@@ -409,8 +450,8 @@ impl Placement {
+ }
+ 
+ impl Aliased {
+-    /// For the device tests: its checks.
+-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    /// For the tests: its checks.
++    #[cfg(test)]
+     pub(crate) fn checks(&self) -> usize {
+         self.checks.len()
+     }
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 9cf6c93..3900515 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1211,17 +1211,16 @@ impl Building {
+             self.split()?;
+             segment += 1;
+         }
+-        let part = self.gpu.segments[segment]
+-            .aliased
+-            .get_or_insert_with(Box::default);
++        let part = &mut self.gpu.segments[segment].aliased;
+         let marks = self.marks.get_or_insert_with(Box::default);
+         Ok(marks.used(uses, segment, part))
+     }
+ 
+-    /// Whether a heap placement of the device has links (`crate::alias`): where none has, a
+-    /// command's uses look at no placement.
++    /// Whether a heap placement of the device may take part (`crate::alias`): while no heap id is
++    /// live on the device, a command's uses look at no placement.
+     pub(crate) fn aliased(&self) -> bool {
+-        self.device.core().heap_ids.any_linked()
++        let ids = &self.device.core().heap_ids;
++        ids.any_linked() || ids.any_heaps()
+     }
+ 
+     /// [`aliases`](Self::aliases) and [`record_moves`](Self::record_moves) for a command outside a
+diff --git a/crates/metal2vulkan-runtime/src/hazard.rs b/crates/metal2vulkan-runtime/src/hazard.rs
+index be567a3..0f63e38 100644
+--- a/crates/metal2vulkan-runtime/src/hazard.rs
++++ b/crates/metal2vulkan-runtime/src/hazard.rs
+@@ -170,7 +170,7 @@ impl Ids {
+ /// use of any other, whether or not their bytes meet. An exported surface's planes in place and
+ /// its buffer take one alike ([`HeapId::unit`]). Its id goes back once no resource holds it.
+ pub(crate) struct HeapId {
+-    core: Arc<Core>,
++    core: Option<Arc<Core>>,
+     id: u32,
+     /// Its resources' live placements, whose bytes meeting link them (`crate::alias`).
+     places: Mutex<Places>,
+@@ -180,13 +180,23 @@ impl HeapId {
+     /// A new id that resources over one memory take as one: an exported surface's planes in
+     /// place and its buffer ([`crate::Surface::buffer`]).
+     pub(crate) fn unit(core: &Arc<Core>) -> Arc<HeapId> {
++        core.heap_ids.live.fetch_add(1, Relaxed);
+         Arc::new(HeapId {
+-            core: Arc::clone(core),
++            core: Some(Arc::clone(core)),
+             id: core.ids.take(),
+             places: Mutex::new(Places::default()),
+         })
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn for_test() -> Arc<HeapId> {
++        Arc::new(HeapId {
++            core: None,
++            id: 1,
++            places: Mutex::new(Places::default()),
++        })
++    }
++
+     /// The id.
+     pub(crate) fn get(&self) -> u32 {
+         self.id
+@@ -199,17 +209,22 @@ impl HeapId {
+ 
+     /// A placement of the heap began to take part (`gained`) or ceased to (`crate::alias`).
+     pub(crate) fn linked(&self, gained: bool) {
+-        let linked = &self.core.heap_ids.linked;
+-        match gained {
+-            true => linked.fetch_add(1, Relaxed),
+-            false => linked.fetch_sub(1, Relaxed),
+-        };
++        if let Some(core) = &self.core {
++            let linked = &core.heap_ids.linked;
++            match gained {
++                true => linked.fetch_add(1, Relaxed),
++                false => linked.fetch_sub(1, Relaxed),
++            };
++        }
+     }
+ }
+ 
+ impl Drop for HeapId {
+     fn drop(&mut self) {
+-        self.core.ids.give_back(self.id);
++        if let Some(core) = &self.core {
++            core.heap_ids.live.fetch_sub(1, Relaxed);
++            core.ids.give_back(self.id);
++        }
+     }
+ }
+ 
+@@ -220,6 +235,8 @@ impl Drop for HeapId {
+ #[derive(Default)]
+ pub(crate) struct HeapIds {
+     state: Mutex<HeapIdState>,
++    /// Live heap ids on the device (`HeapId::unit` and `HeapIds::of`).
++    live: AtomicUsize,
+     /// The device's heap placements that take part (`crate::alias`): while none does, a command's
+     /// uses look at no placement.
+     linked: AtomicUsize,
+@@ -235,6 +252,11 @@ struct HeapIdState {
+ const HEAP_IDS_PRUNE: usize = 64;
+ 
+ impl HeapIds {
++    /// Whether any heap placement id is live on the device.
++    pub(crate) fn any_heaps(&self) -> bool {
++        self.live.load(Relaxed) != 0
++    }
++
+     /// Whether a heap placement of the device has links.
+     pub(crate) fn any_linked(&self) -> bool {
+         self.linked.load(Relaxed) != 0
+@@ -250,8 +272,9 @@ impl HeapIds {
+             state.heaps.retain(|_, id| id.strong_count() > 0);
+             state.prune_at = state.heaps.len() * 2;
+         }
++        self.live.fetch_add(1, Relaxed);
+         let id = Arc::new(HeapId {
+-            core: Arc::clone(core),
++            core: Some(Arc::clone(core)),
+             id: core.ids.take(),
+             places: Mutex::new(Places::default()),
+         });
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f4c584b..1513171 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3253,7 +3253,7 @@ impl RenderCommandEncoder {
+     /// rendering's end and its new beginning. Refused as another command that ends the rendering
+     /// is while a visibility result's query counts the draws.
+     fn draw_aliases(&mut self) -> Result<(), Error> {
+-        if !self.core.heap_ids.any_linked() {
++        if !self.core.heap_ids.any_linked() && !self.core.heap_ids.any_heaps() {
+             return Ok(());
+         }
+         let Some(state) = &self.pipeline else {
+diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
+index dc34ffa..3629105 100644
+--- a/crates/metal2vulkan-runtime/src/tests/alias.rs
++++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
+@@ -22,6 +22,89 @@
+ //!
+ //! `llvm-as` assembles the kernels' libraries; without it the tests are skipped, visibly.
+ 
++mod lazy_marks {
++    use crate::alias::{uses, Aliased, Marks, Moved, Placement};
++    use crate::hazard::{Access, HeapId};
++    use ash::vk;
++    use ash::vk::Handle;
++
++    fn moved(raw_id: u64) -> Moved {
++        Moved {
++            image: vk::Image::from_raw(raw_id),
++            home: vk::ImageLayout::GENERAL,
++            aspects: vk::ImageAspectFlags::COLOR,
++        }
++    }
++
++    /// Regression for MPSTemporaryImage / MPSImageGaussianBlur automatic-heap aliasing:
++    /// `temp0` is placed at `[0, 65536)` with no overlapping placement yet (`!temp0.linked()`),
++    /// written in pass 0 and read in pass 1; `[temp0 makeAliasable]` then allows `temp2` to be
++    /// created mid-command-buffer at `[0, 32768)` and written in pass 2. `Marks` must emit an
++    /// in-place `VK_IMAGE_LAYOUT_UNDEFINED -> GENERAL` barrier before pass 2 rather than queuing
++    /// `temp2` as a segment-head check ahead of pass 0.
++    #[test]
++    fn lazy_overlapping_texture_after_write_and_read_moves_in_place() {
++        let heap = HeapId::for_test();
++        let mut marks = Marks::default();
++        let mut part: Option<Box<Aliased>> = None;
++
++        let temp0 = Placement::new(&heap, 0, 65536, Some(moved(10)));
++        let temp1 = Placement::new(&heap, 65536, 131072, Some(moved(11)));
++        assert!(!temp0.linked() && !temp1.linked());
++
++        // Pass 0 writes temp0.
++        let u0 = uses([(Some(&temp0), Access::Write)].into_iter());
++        assert!(!marks.splits(&u0, 0));
++        assert!(marks.used(&u0, 0, &mut part).is_empty());
++        assert!(part.is_none());
++
++        // Pass 1 reads temp0 and writes disjoint temp1.
++        let u1 = uses([(Some(&temp0), Access::Read), (Some(&temp1), Access::Write)].into_iter());
++        assert!(!marks.splits(&u1, 0));
++        assert!(marks.used(&u1, 0, &mut part).is_empty());
++        assert!(part.is_none());
++
++        // Pass 2 creates temp2 overlapping temp0 after [temp0 makeAliasable] and writes temp2.
++        let temp2 = Placement::new(&heap, 0, 32768, Some(moved(12)));
++        assert!(temp0.linked() && temp2.linked());
++        let u2 = uses([(Some(&temp1), Access::Read), (Some(&temp2), Access::Write)].into_iter());
++        assert!(!marks.splits(&u2, 0), "in-place move needs no segment split");
++        let moves = marks.used(&u2, 0, &mut part);
++        assert_eq!(moves.len(), 1, "temp2 must transition from UNDEFINED in place");
++        assert_eq!(moves[0].image.as_raw(), 12);
++        assert_eq!(moves[0].old_layout.as_raw(), vk::ImageLayout::UNDEFINED.as_raw());
++        assert_eq!(moves[0].new_layout.as_raw(), vk::ImageLayout::GENERAL.as_raw());
++        assert!(
++            part.as_ref().is_some_and(|a| a.checks() == 0),
++            "temp2 must not be queued at the head of segment 0 ahead of pass 0"
++        );
++    }
++
++    /// When `temp0` was only read (not written) in segment 0 before `temp2` was lazily placed
++    /// over `[0, 32768)`, `temp2`'s write owes a segment-head check that splits into segment 1
++    /// behind `temp0`'s read.
++    #[test]
++    fn lazy_overlapping_texture_after_read_only_splits_segment() {
++        let heap = HeapId::for_test();
++        let mut marks = Marks::default();
++        let mut part0: Option<Box<Aliased>> = None;
++        let mut part1: Option<Box<Aliased>> = None;
++
++        let temp0 = Placement::new(&heap, 0, 65536, Some(moved(20)));
++        let u0 = uses([(Some(&temp0), Access::Read)].into_iter());
++        assert!(!marks.splits(&u0, 0));
++        assert!(marks.used(&u0, 0, &mut part0).is_empty());
++        assert!(part0.is_none());
++
++        let temp2 = Placement::new(&heap, 0, 32768, Some(moved(21)));
++        let u1 = uses([(Some(&temp2), Access::Write)].into_iter());
++        assert!(marks.splits(&u1, 0), "segment must split behind temp0's read");
++        let moves = marks.used(&u1, 1, &mut part1);
++        assert!(moves.is_empty());
++        assert_eq!(part1.as_ref().map_or(0, |a| a.checks()), 1);
++    }
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::buffer::BufferObject;

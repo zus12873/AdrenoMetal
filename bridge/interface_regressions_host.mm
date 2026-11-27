@@ -53,6 +53,46 @@ int main(int argc,char **argv) {@autoreleasepool {
  td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
  auto ht=[heap newTextureWithDescriptor:td];CHECK(ht);used=heap.usedSize;
  [ht makeAliasable];CHECK(ht.isAliasable && heap.usedSize<used);
+ // Lazy mid-command-buffer makeAliasable reuse on an automatic heap preserves disjoint pass results.
+ {
+  auto ahd=[MTLHeapDescriptor new];ahd.size=256*1024;ahd.storageMode=MTLStorageModePrivate;
+  auto aheap=[dev newHeapWithDescriptor:ahd];CHECK(aheap);
+  auto d0=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:64 height:16 mipmapped:NO];
+  d0.storageMode=MTLStorageModePrivate;d0.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+  auto d1=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:32 height:16 mipmapped:NO];
+  d1.storageMode=MTLStorageModePrivate;d1.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+  auto d2=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:16 height:8 mipmapped:NO];
+  d2.storageMode=MTLStorageModePrivate;d2.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+  auto cb=[queue commandBuffer];CHECK(cb);
+  auto t0=[aheap newTextureWithDescriptor:d0];CHECK(t0);
+  auto p0=[MTLRenderPassDescriptor renderPassDescriptor];
+  p0.colorAttachments[0].texture=t0;p0.colorAttachments[0].loadAction=MTLLoadActionClear;
+  p0.colorAttachments[0].storeAction=MTLStoreActionStore;p0.colorAttachments[0].clearColor=MTLClearColorMake(0.25,0.5,0.75,1.0);
+  [[cb renderCommandEncoderWithDescriptor:p0] endEncoding];
+  auto t1=[aheap newTextureWithDescriptor:d1];CHECK(t1);
+  auto b0=[cb blitCommandEncoder];
+  [b0 copyFromTexture:t0 sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,16,1)
+            toTexture:t1 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+  [b0 endEncoding];
+  [t0 makeAliasable];
+  auto t2=[aheap newTextureWithDescriptor:d2];CHECK(t2);
+  auto p2=[MTLRenderPassDescriptor renderPassDescriptor];
+  p2.colorAttachments[0].texture=t2;p2.colorAttachments[0].loadAction=MTLLoadActionClear;
+  p2.colorAttachments[0].storeAction=MTLStoreActionStore;p2.colorAttachments[0].clearColor=MTLClearColorMake(0.5,0.25,0.125,1.0);
+  [[cb renderCommandEncoderWithDescriptor:p2] endEncoding];
+  auto rb1=[dev newBufferWithLength:32*16*8 options:MTLResourceStorageModeShared];
+  auto rb2=[dev newBufferWithLength:16*8*8 options:MTLResourceStorageModeShared];
+  auto b1=[cb blitCommandEncoder];
+  [b1 copyFromTexture:t1 sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,16,1)
+             toBuffer:rb1 destinationOffset:0 destinationBytesPerRow:32*8 destinationBytesPerImage:32*16*8];
+  [b1 copyFromTexture:t2 sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(16,8,1)
+             toBuffer:rb2 destinationOffset:0 destinationBytesPerRow:16*8 destinationBytesPerImage:16*8*8];
+  [b1 endEncoding];
+  CHECK(finish(cb));
+  const __fp16 *px1=(const __fp16 *)rb1.contents,*px2=(const __fp16 *)rb2.contents;
+  CHECK((float)px1[0]==0.25f && (float)px1[1]==0.5f && (float)px1[2]==0.75f && (float)px1[3]==1.0f);
+  CHECK((float)px2[0]==0.5f && (float)px2[1]==0.25f && (float)px2[2]==0.125f && (float)px2[3]==1.0f);
+ }
  // Query and allocation must use the same layout policy, including texture views.
  for(bool optimized:{false,true}) {
   auto layout=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:242 height:242 mipmapped:NO];
