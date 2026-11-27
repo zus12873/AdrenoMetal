@@ -1,0 +1,274 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -273,6 +273,8 @@ impl Pushed {
+ pub(crate) struct Gpu {
+     pub(crate) recorder: Option<Recorder>,
+     pub(crate) native_presentation: bool,
++    /// Optional list of `(host_import_alias_ptr, mode)` pairs touched by this command buffer.
++    pub(crate) scoped_host_imports: Option<Vec<(usize, u32)>>,
+     pub(crate) segments: Vec<Segment>,
+     /// Each heap's block the commands use (`useHeap:`), once: a block released meanwhile is
+     /// reused only after the command buffer retires.
+@@ -420,6 +422,7 @@ impl CommandBuffer {
+                         gpu: Gpu {
+                             recorder: None,
+                             native_presentation: false,
++                            scoped_host_imports: None,
+                             segments: vec![Segment::default()],
+                             blocks: Vec::new(),
+                             kept,
+@@ -470,6 +473,15 @@ impl CommandBuffer {
+         })
+     }
+ 
++    /// Records the imported host-memory addresses and maintenance modes touched by this command
++    /// buffer so the submit thread can bracket `vkQueueSubmit2` with scoped maintenance hints.
++    pub fn set_scoped_host_imports(&self, imports: Vec<(usize, u32)>) -> Result<(), Error> {
++        self.building(|building| {
++            building.gpu.scoped_host_imports = Some(imports);
++            Ok(())
++        })
++    }
++
+     /// Runs `f` on what is being recorded. Err: [`Refusal::Committed`];
+     /// [`Refusal::EncoderOpen`].
+     fn building<R>(&self, f: impl FnOnce(&mut Building) -> Result<R, Error>) -> Result<R, Error> {
+@@ -1880,6 +1891,7 @@ fn retire_gpu(core: &Core, gpu: Gpu, error: Option<Error>) {
+         executed,
+         queries,
+         native_presentation: _,
++        scoped_host_imports: _,
+     } = gpu;
+     if let Some(recorder) = recorder {
+         core.recorders.give_back(core, recorder);
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -157,6 +157,7 @@ pub use render_encoder::{
+ };
+ pub use sampler::SamplerState;
+ pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
++pub use submit::{set_scoped_submit_hooks, ScopedSubmitBegin, ScopedSubmitEnd};
+ pub use surface::{
+     PlaneLayout, PlaneSpec, Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,
+ };
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -78,8 +78,105 @@ use crate::texture::{Homing, Image, OverCopy, TextureInner, TextureObject, Zeroi
+ use crate::times;
+ use ash::vk;
+ use std::collections::VecDeque;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::ffi::c_void;
++use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
++
++/// Callback invoked on the submit thread immediately before `vkQueueSubmit2` with the batch's
++/// deduplicated host-import alias addresses and per-import maintenance modes.
++pub type ScopedSubmitBegin = unsafe extern "C" fn(*const *const c_void, *const u32, u32);
++
++/// Callback invoked on the submit thread immediately after `vkQueueSubmit2` returns.
++pub type ScopedSubmitEnd = unsafe extern "C" fn();
++
++const SCOPED_IMPORT_MAX: usize = 64;
++static SCOPED_BEGIN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
++static SCOPED_END: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
++
++/// Registers optional callbacks invoked on the submit thread around each eligible
++/// `vkQueueSubmit2` call when every command buffer in the batch declared its host imports.
++///
++/// # Safety
++///
++/// When provided, `begin` and `end` must remain valid for the process lifetime and safe to call
++/// sequentially on the runtime's submit thread.
++pub unsafe fn set_scoped_submit_hooks(
++    begin: Option<ScopedSubmitBegin>,
++    end: Option<ScopedSubmitEnd>,
++) {
++    match (begin, end) {
++        (Some(begin), Some(end)) => {
++            SCOPED_END.store(end as *mut c_void, Ordering::Release);
++            SCOPED_BEGIN.store(begin as *mut c_void, Ordering::Release);
++        }
++        _ => {
++            SCOPED_BEGIN.store(std::ptr::null_mut(), Ordering::Release);
++            SCOPED_END.store(std::ptr::null_mut(), Ordering::Release);
++        }
++    }
++}
++
++struct ScopedSubmitGuard {
++    end: ScopedSubmitEnd,
++}
++
++impl ScopedSubmitGuard {
++    fn enter(entries: &[(usize, u32)]) -> Option<Self> {
++        if entries.len() > SCOPED_IMPORT_MAX {
++            return None;
++        }
++        let begin_raw = SCOPED_BEGIN.load(Ordering::Acquire);
++        let end_raw = SCOPED_END.load(Ordering::Acquire);
++        if begin_raw.is_null() || end_raw.is_null() {
++            return None;
++        }
++        // SAFETY: both pointers were stored by `set_scoped_submit_hooks` as matching function pointers.
++        let begin: ScopedSubmitBegin = unsafe { std::mem::transmute(begin_raw) };
++        let end: ScopedSubmitEnd = unsafe { std::mem::transmute(end_raw) };
++        let mut ptrs = [std::ptr::null::<c_void>(); SCOPED_IMPORT_MAX];
++        let mut modes = [0u32; SCOPED_IMPORT_MAX];
++        for (index, &(ptr, mode)) in entries.iter().enumerate() {
++            ptrs[index] = ptr as *const c_void;
++            modes[index] = mode;
++        }
++        let (ptrs_ptr, modes_ptr) = if entries.is_empty() {
++            (std::ptr::null(), std::ptr::null())
++        } else {
++            (ptrs.as_ptr(), modes.as_ptr())
++        };
++        // SAFETY: `ptrs` and `modes` live for the call and hold `entries.len()` elements.
++        unsafe {
++            begin(ptrs_ptr, modes_ptr, entries.len() as u32);
++        }
++        Some(Self { end })
++    }
++}
++
++impl Drop for ScopedSubmitGuard {
++    fn drop(&mut self) {
++        // SAFETY: matches the `begin` call made in `enter` on the same submit thread.
++        unsafe {
++            (self.end)();
++        }
++    }
++}
++
++fn merge_scoped_imports(dst: &mut Option<Vec<(usize, u32)>>, src: Option<&[(usize, u32)]>) {
++    let (Some(entries), Some(src)) = (dst.as_mut(), src) else {
++        *dst = None;
++        return;
++    };
++    for &(ptr, mode) in src {
++        if let Some(existing) = entries.iter_mut().find(|(p, _)| *p == ptr) {
++            existing.1 |= mode;
++        } else if entries.len() < SCOPED_IMPORT_MAX {
++            entries.push((ptr, mode));
++        } else {
++            *dst = None;
++            return;
++        }
++    }
++}
+ 
+ /// The command buffers one submission ends at most. A larger group is fewer submissions, until
+ /// the group grows past what a completion can release: on the UHD 630, sixteen ran a burst of 160
+@@ -355,6 +434,8 @@ pub(crate) struct Upload {
+     /// Its pair of timestamp queries, its start written as it began and its end as it ends
+     /// ([`times::begin_own`]); None where it runs untimed.
+     stamps: Option<times::Pair>,
++    /// Whether any call recorded into this upload may touch host-imported memory.
++    touches_host_import: bool,
+ }
+ 
+ /// A zero fill's buffer and its range of bytes.
+@@ -409,6 +490,7 @@ impl Upload {
+                 filled: Vec::new(),
+                 leading: None,
+                 stamps: times::begin_own(core, command),
++                touches_host_import: false,
+             }),
+             Err(error) => {
+                 core.recorders.give_back(core, recorder);
+@@ -545,6 +628,9 @@ struct Batch {
+     /// The first failed call recording a command buffer of moves that leads a segment of it
+     /// (`crate::alias::stage`), which loses the device.
+     lost: Option<DeviceLoss>,
++    /// Merged scoped host imports across every command buffer staged in this batch, or `None`
++    /// when any member is unscoped or the combined set exceeds `SCOPED_IMPORT_MAX`.
++    scoped_imports: Option<Vec<(usize, u32)>>,
+ }
+ 
+ /// One part of a submit info: a segment's or an upload's commands and its signals, and for a
+@@ -823,7 +909,11 @@ impl Work {
+         held: [Held; N],
+         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+     ) -> Result<(), Error> {
++        let touches_host_import = held
++            .iter()
++            .any(|item| matches!(item, Held::Texture(image) if image.has_external_backing()));
+         let recorded = self.record_upload(core, stage, held, |device, upload| {
++            upload.touches_host_import |= touches_host_import;
+             record(device, upload.command)
+         });
+         if recorded.is_err() {
+@@ -1903,6 +1985,7 @@ impl WorkState {
+             reached: Vec::new(),
+             planes: Vec::new(),
+             lost: None,
++            scoped_imports: Some(Vec::new()),
+         });
+         if leads {
+             group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
+@@ -1914,6 +1997,10 @@ impl WorkState {
+             }
+             group.unseen += 1;
+         }
++        merge_scoped_imports(
++            &mut group.scoped_imports,
++            pending.gpu.scoped_host_imports.as_deref(),
++        );
+         group.leans.join(&segment.overs);
+         for buffer in &segment.managed_written {
+             if !group.written.iter().any(|kept| kept.id() == buffer.id()) {
+@@ -2474,6 +2561,7 @@ impl Batch {
+             reached: Vec::new(),
+             planes: Vec::new(),
+             lost: None,
++            scoped_imports: None,
+         }
+     }
+ }
+@@ -2553,6 +2641,11 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         copy_ins,
+         mut planes,
+         lost,
++        scoped_imports,
+         ..
+     } = batch;
++    let scoped_eligible = copy_ins.is_empty()
++        && backs.is_empty()
++        && planes.is_empty()
++        && uploads.iter().all(|upload| !upload.touches_host_import);
+     let device = &core.device;
+@@ -2749,8 +2843,13 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             // the one wait, a sparse bind's, is on a signal submitted earlier, and every signal
+             // raises its semaphore;
+             // the queue is held.
++            let _scoped = scoped_eligible
++                .then_some(scoped_imports.as_deref())
++                .flatten()
++                .and_then(ScopedSubmitGuard::enter);
+             ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
+                 .map_err(DeviceLoss::of("vkQueueSubmit2"));
++            drop(_scoped);
+             let nanos = times::host_time().saturating_sub(began);
+             core.counters.submit_call(nanos);
+             if call.met_free() {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -734,4 +734,13 @@ impl Image {
+ impl Image {
++    /// Whether this image aliases a buffer or external surface backing rather than runtime-owned
++    /// storage.
++    pub(crate) fn has_external_backing(&self) -> bool {
++        matches!(
++            self._under,
++            Some(Under::Buffer { .. } | Under::Surface { .. })
++        )
++    }
++
+     /// Adds the image to `planes` where it is a Direct3D 11 texture's plane
+     /// (`Device::import_d3d11_surface`, on Windows) not yet there: each submission that reaches
+     /// such an image hands it over at its start and its end ([`handed`](Self::handed)).

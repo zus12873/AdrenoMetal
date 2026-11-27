@@ -1058,6 +1058,17 @@ pub extern "C" fn nmb_buffer_contents(buffer: *const NmbBuffer) -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_host_import_address(buffer: *const NmbBuffer) -> *const c_void {
+    guard(std::ptr::null(), || {
+        Ok(get(buffer)?
+            .0
+            .peek()
+            .and_then(|b| b.host_import_address())
+            .map_or(std::ptr::null(), |addr| addr as *const c_void))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_length(buffer: *const NmbBuffer) -> u64 {
     guard(0, || Ok(get(buffer)?.0.bytes()))
 }
@@ -2776,6 +2787,44 @@ pub extern "C" fn nmb_command_buffer_wait_gpu_completed(command_buffer: *mut Nmb
 pub extern "C" fn nmb_command_buffer_native_presentation(command_buffer: *const NmbCommandBuffer) -> bool {
     guard(false, || {
         get(command_buffer)?.0.schedule_native_presentation().map_err(e("native presentation"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_set_scoped_submit_hooks(
+    begin: Option<metal2vulkan_runtime::ScopedSubmitBegin>,
+    end: Option<metal2vulkan_runtime::ScopedSubmitEnd>,
+) {
+    unsafe {
+        metal2vulkan_runtime::set_scoped_submit_hooks(begin, end);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_command_buffer_set_scoped_host_imports(
+    command_buffer: *const NmbCommandBuffer,
+    ptrs: *const *const c_void,
+    modes: *const u32,
+    count: u32,
+) -> bool {
+    guard(false, || {
+        let count = count as usize;
+        let mut imports = Vec::with_capacity(count);
+        if count > 0 {
+            if ptrs.is_null() || modes.is_null() {
+                return Err("null scoped host-import array".into());
+            }
+            let ptrs = unsafe { std::slice::from_raw_parts(ptrs, count) };
+            let modes = unsafe { std::slice::from_raw_parts(modes, count) };
+            for (&ptr, &mode) in ptrs.iter().zip(modes.iter()) {
+                imports.push((ptr as usize, mode));
+            }
+        }
+        get(command_buffer)?
+            .0
+            .set_scoped_host_imports(imports)
+            .map_err(e("scoped host imports"))?;
         Ok(true)
     })
 }

@@ -45,7 +45,8 @@ pub fn compute(
     device: &rt::Device,
     descriptor: &ComputePipelineDescriptor,
 ) -> Result<ComputePipelineState, String> {
-    crate::archive::Registry::for_device(device)?.prepare_compute(device, descriptor);
+    let registry = crate::archive::Registry::for_device(device)?;
+    registry.prepare_compute(device, descriptor);
     let mut held = Vec::new();
     let mut refused = None;
     let raw = device
@@ -55,6 +56,7 @@ pub fn compute(
         .map_err(|e| refused.unwrap_or_else(|| format!("compute pipeline: {e:?}")))?;
     raw.finish_pipeline()
         .map_err(|e| format!("compute pipeline finish: {e:?}"))?;
+    registry.notify_publish();
     Ok(ComputePipelineState {
         raw,
         ownership: crate::ownership::Ownership::new(held.iter().map(|r| r.owner()).collect()),
@@ -64,7 +66,8 @@ pub fn render(
     device: &rt::Device,
     descriptor: &RenderPipelineDescriptor,
 ) -> Result<RenderPipelineState, String> {
-    crate::archive::Registry::for_device(device)?.prepare_render(device, descriptor);
+    let registry = crate::archive::Registry::for_device(device)?;
+    registry.prepare_render(device, descriptor);
     let mut held = Vec::new();
     let mut refused = None;
     let raw = device
@@ -74,6 +77,7 @@ pub fn render(
         .map_err(|e| refused.unwrap_or_else(|| format!("render pipeline: {e:?}")))?;
     raw.finish_pipeline()
         .map_err(|e| format!("render pipeline finish: {e:?}"))?;
+    registry.notify_publish();
     Ok(RenderPipelineState {
         raw,
         ownership: crate::ownership::Ownership::new(held.iter().map(|r| r.owner()).collect()),

@@ -1,0 +1,201 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -181,6 +181,9 @@ struct CbState {
+     /// Progress value of the submission carrying its last segment, once passed to `vkQueueSubmit2`
+     /// (or `Some(0)` when it retired with no GPU work and no prior submission in flight).
+     submitted_value: Option<u64>,
++    /// The threads waiting on `changed` ([`CommandBuffer::wait`]): its enqueue and commit wake
++    /// them only where one waits, each wake a system call whether or not one does.
++    waiters: usize,
+ }
+ 
+ impl CbState {
+@@ -450,6 +453,7 @@ impl CommandBuffer {
+                     encoding: false,
+                     stamps: None,
+                     submitted_value: None,
++                    waiters: 0,
+                 }),
+                 changed: Condvar::new(),
+             }),
+@@ -653,7 +657,9 @@ impl CommandBuffer {
+         if state.status == CommandBufferStatus::NotEnqueued {
+             work.enqueue(&self.inner);
+             state.status = CommandBufferStatus::Enqueued;
+-            self.inner.changed.notify_all();
++            if state.waiters > 0 {
++                self.inner.changed.notify_all();
++            }
+         }
+         Ok(())
+     }
+@@ -725,7 +731,9 @@ impl CommandBuffer {
+             timed: stamps.is_some(),
+         };
+         state.status = CommandBufferStatus::Committed;
+-        self.inner.changed.notify_all();
++        if state.waiters > 0 {
++            self.inner.changed.notify_all();
++        }
+         let ended = state.ended;
+         drop(state);
+         // Where it is the last handle, the device ends below, once no lock is held.
+@@ -876,11 +884,18 @@ impl CommandBuffer {
+         self.inner.queue.is(queue)
+     }
+ 
+-    fn wait<'a>(&self, state: MutexGuard<'a, CbState>) -> MutexGuard<'a, CbState> {
+-        self.inner
+-            .changed
+-            .wait(state)
+-            .unwrap_or_else(PoisonError::into_inner)
++    /// Waits for a change of `state`, counted among its waiters while it waits.
++    fn wait<'a>(&self, mut state: MutexGuard<'a, CbState>) -> MutexGuard<'a, CbState> {
++        state.waiters += 1;
++        let mut state = (self.inner.changed.wait(state)).unwrap_or_else(PoisonError::into_inner);
++        state.waiters -= 1;
++        state
++    }
++
++    /// For the device tests: the threads waiting on its status.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn waiters(&self) -> usize {
++        self.state().waiters
+     }
+ 
+     /// `status`.
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -679,6 +679,9 @@ pub(crate) fn run(core: Arc<Core>) {
+         if newly_lost.is_some() || !retire.is_empty() || !fire.is_empty() {
+             state.waiting = Waiting::Not;
+             drop(state);
++            // A round that fired events or found the device lost wakes held work whatever it
++            // reached (`Work::completed`).
++            let reached = (newly_lost.is_none() && fire.is_empty()).then(|| done.completed());
+             if let Some(loss) = newly_lost {
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 done.enter(format!("the loss's fault report and work.lose ({loss:?})"));
+@@ -689,7 +692,7 @@ pub(crate) fn run(core: Arc<Core>) {
+             // it ends, so held work waits for its end.
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             done.enter("work.completed".to_owned());
+-            core.work.completed();
++            core.work.completed(reached);
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             done.enter("pool.retired".to_owned());
+             core.pool.retired();
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -194,9 +194,12 @@ pub(crate) struct Work {
+     /// lost: a staging call asleep for it looks again ([`Work::stage`]). Signalled only while one
+     /// sleeps ([`WorkState::span_sleepers`]).
+     spans: Condvar,
+-    /// A queue holds a group, or a command buffer for room: the completion thread wakes the
+-    /// thread as submissions complete.
+-    keeping: AtomicBool,
++    /// The progress value whose completion can leave room for what a queue holds, a group or a
++    /// command buffer held for room: the first of that queue's submissions not seen complete
++    /// ([`room`]), the lowest over the queues that hold. The completion thread wakes the thread
++    /// for a completion that reaches it ([`Work::completed`]); 0 while the thread passes, so any
++    /// completion then wakes it again, and `u64::MAX` while no queue holds.
++    wake_at: AtomicU64,
+     /// Bytes of textures and blocks released while an upload held them, since the last
+     /// submission that left no upload unsent: they count against [`UPLOAD_BYTES`]. A texture's
+     /// release adds without the work lock, which its drop may run under.
+@@ -638,8 +641,8 @@ impl Work {
+                 lost_at: 0,
+             }),
+             changed: Condvar::new(),
+             spans: Condvar::new(),
+-            keeping: AtomicBool::new(false),
++            wake_at: AtomicU64::new(u64::MAX),
+             released: AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             counting: AtomicBool::new(false),
+@@ -739,10 +742,13 @@ impl Work {
+         self.wake();
+     }
+ 
+-    /// Submissions completed: where a queue holds a group or a command buffer for room, it may
+-    /// go.
+-    pub(crate) fn completed(&self) {
+-        if self.keeping.load(Ordering::SeqCst) {
++    /// Submissions completed through `reached`, or, with none, a round that fired events or found
++    /// the device lost: where a queue holds a group or a command buffer for room, it may go. A
++    /// completion short of the submission whose end leaves room, as a member of a group sent
++    /// member by member before its last, wakes nothing.
++    pub(crate) fn completed(&self, reached: Option<u64>) {
++        let at = self.wake_at.load(Ordering::SeqCst);
++        if at != u64::MAX && reached.is_none_or(|reached| reached >= at) {
+             self.poke();
+         }
+     }
+@@ -2351,7 +2357,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     let work = &core.work;
+     // Marked before the completed value is read: a completion the read misses sees the mark and
+     // wakes the thread.
+-    work.keeping.store(true, Ordering::SeqCst);
++    work.wake_at.store(0, Ordering::SeqCst);
+     state.settle(core.done.completed());
+     let mut joined: Vec<Joined> = Vec::new();
+     let mut ended: Vec<Ended> = Vec::new();
+@@ -2414,9 +2420,15 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+             .front()
+             .is_some_and(|entry| entry.held.is_some())
+     };
+-    if (state.fifos.iter()).all(|fifo| fifo.group.is_none() && !holds(fifo)) {
+-        work.keeping.store(false, Ordering::SeqCst);
+-    }
++    // What a queue holds goes once its first submission in flight completes, so completions
++    // short of that one, as a group's members before its last, wake nothing. One during the pass
++    // saw the mark of 0 and wakes the thread again.
++    let wake_at = (state.fifos.iter())
++        .filter(|fifo| fifo.group.is_some() || holds(fifo))
++        .map(|fifo| (fifo.in_flight.front()).map_or(0, |&(value, _)| value))
++        .min()
++        .unwrap_or(u64::MAX);
++    work.wake_at.store(wake_at, Ordering::SeqCst);
+     if !joined.is_empty() || !ended.is_empty() {
+         drop(state);
+         scheduled(&mut joined);
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -4753,4 +4753,33 @@ pub(crate) mod on_device {
+             drop((kept, alone, a, b, arena, event, queue, device));
+         });
+     }
++
++    /// A thread that waits for a command buffer not yet enqueued or committed wakes as its status
++    /// changes: its enqueue and commit find the waiter and wake it, and the wait returns once the
++    /// command buffer completed, its write done.
++    #[test]
++    fn every_device_wakes_a_wait_begun_before_the_commit() {
++        each_device("command_wait_before_commit", |name, _, device| {
++            let mut arena = Arena::new(&device);
++            let written = arena.buffer();
++            let queue = queue(&device);
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            fill(&command_buffer, &written, 7);
++            thread::scope(|scope| {
++                let waiter = scope.spawn(|| command_buffer.wait_until_completed());
++                within(name, || command_buffer.waiters() == 1);
++                command_buffer.commit().expect("a commit");
++                (waiter.join().expect("the waiter")).expect("the wait");
++            });
++            assert_eq!(
++                command_buffer.status(),
++                CommandBufferStatus::Completed,
++                "{name}"
++            );
++            assert_eq!(command_buffer.waiters(), 0, "{name}: the wait left");
++            assert_eq!(word(&written), 7, "{name}: the write done");
++            drop((command_buffer, queue));
++            drop((written, arena, device));
++        });
++    }
+ }

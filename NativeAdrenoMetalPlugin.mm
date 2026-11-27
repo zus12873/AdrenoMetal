@@ -791,7 +791,7 @@ __attribute__((constructor)) static void tripleBufferFromBootArgs() {
 // and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
 // not at a VBL. SkyLight adds its updater delay (0.5 ms) and updates at once only when the last update is more than 1.25 frames before
 // the answer, so before the due time the answer is the due time less that delay, after it the least time 1.25 frames past the last
-// start. Without an update in the last second the grid's answer stands. The refresh is vsync='s (120 by default).
+// start. Without an update in the last 0.15 seconds the grid's answer stands. The refresh is vsync='s (120 by default).
 // DroidVM: a heavy window drag from 60 to 96 frames a second.
 static std::atomic<uint64_t> gUpdateBegan{0}, gLastAsk{0};
 static double hostSeconds(uint64_t t) {
@@ -838,7 +838,7 @@ __attribute__((constructor)) static void freeWakeupFromBootArgs() {
         const uint64_t began = gUpdateBegan.load(std::memory_order_relaxed);
         if (grid <= 0 || !began) return grid;
         const double now = hostSeconds(mach_absolute_time()), start = hostSeconds(began);
-        if (now - start > 1.0) return grid;
+        if (now - start > 0.15) return grid;
         const double due = start + refresh - 0.0005, ahead = start + 1.25 * refresh + 0.001;
         if (now < due) return due < grid ? due : grid;
         return now > ahead ? now : ahead;

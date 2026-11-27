@@ -174,6 +174,8 @@ NmbBuffer *nmb_buffer_new_no_copy_releasing(NmbDevice *, void *pointer, uint64_t
 void nmb_buffer_release(NmbBuffer *);
 /* The CPU pointer and the GPU address are the buffer's for its life: once either is handed out the buffer is never discarded. */
 void *nmb_buffer_contents(const NmbBuffer *);
+/* Exact remapped host-import alias address passed to Vulkan external-memory host import, or NULL for non-imported buffers. */
+const void *nmb_buffer_host_import_address(const NmbBuffer *);
 uint64_t nmb_buffer_length(const NmbBuffer *);
 uint64_t nmb_buffer_gpu_address(const NmbBuffer *);
 /* A command buffer names the resource from the hold until the unhold (its completion, or its release without a commit): the
@@ -368,6 +370,9 @@ bool nmb_command_buffer_commit(NmbCommandBuffer *);
 bool nmb_command_buffer_enqueue(NmbCommandBuffer *);
 // Native display fence snapshots must follow the final driver submission, not queue staging.
 bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *);
+// Scoped host-import submission bracketing on the runtime's submit thread (matched to Turnip's tu_darwin_begin/end_scoped_submit).
+void nmb_set_scoped_submit_hooks(void (*begin)(const void *const *, const uint32_t *, uint32_t), void (*end)(void));
+bool nmb_command_buffer_set_scoped_host_imports(const NmbCommandBuffer *, const void *const *ptrs, const uint32_t *modes, uint32_t count);
 /* Wait for scheduling and scheduled handlers only; false on a refused wait. */
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *);
 /* Wait for the GPU to finish the command buffer's last submission without waiting for completed handlers. */

@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub fn runtime_namespace() -> String { format!("runtime-{}", env!("NMB_RUNTIME_ID")) }
@@ -55,12 +58,48 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+struct PublishState {
+    dirty: bool,
+    stop: bool,
+}
+struct PublishSignal {
+    dirty_fast: AtomicBool,
+    state: Mutex<PublishState>,
+    cond: Condvar,
+}
+impl PublishSignal {
+    fn new(initially_dirty: bool) -> Self {
+        Self {
+            dirty_fast: AtomicBool::new(initially_dirty),
+            state: Mutex::new(PublishState {
+                dirty: initially_dirty,
+                stop: false,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+    fn notify(&self) {
+        if self.dirty_fast.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.dirty = true;
+        self.cond.notify_one();
+    }
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stop = true;
+        self.cond.notify_all();
+    }
+}
+
 pub struct Registry {
     pub buffers: crate::buffer_arena::BufferArena,
     archives: Mutex<Vec<Weak<Mutex<Files>>>>,
     indices: [Arc<crate::ownership::IndexPool>; 2],
     cache_root: PathBuf,
     shared_writer: bool,
+    publish: Arc<PublishSignal>,
     warmed: Mutex<BTreeSet<(u8, Hash256)>>,
     system: Option<Arc<crate::system_cache::SystemLayer>>,
 }
@@ -77,6 +116,7 @@ impl Registry {
             device.raw().device as *const _ as usize,
             Arc::downgrade(self),
         );
+        self.notify_publish();
     }
     pub fn for_device(device: &rt::Device) -> Result<Arc<Self>, String> {
         devices()
@@ -87,9 +127,12 @@ impl Registry {
             .ok_or_else(|| "device has no consumer allocation context".into())
     }
     pub fn new(cache_root: PathBuf) -> Arc<Self> {
+        let shared_writer = crate::system_cache::cache_readable_by_all();
+        let publish = Arc::new(PublishSignal::new(shared_writer));
         let registry = Arc::new(Self {
             cache_root,
-            shared_writer: crate::system_cache::cache_readable_by_all(),
+            shared_writer,
+            publish: Arc::clone(&publish),
             buffers: crate::buffer_arena::BufferArena::default(),
             archives: Mutex::default(),
             warmed: Mutex::default(),
@@ -102,17 +145,65 @@ impl Registry {
         if registry.shared_writer {
             let weak = Arc::downgrade(&registry);
             // Only a system-cache writer publishes. Ordinary applications create no worker.
+            // Sleep on the condition variable until new cache entries or pipelines are created so an
+            // idle compositor makes zero periodic read_dir syscalls.
             let _ = std::thread::Builder::new().name("nmb-cache-publish".into()).spawn(move || {
                 let mut seen = BTreeMap::new();
+                let mut state = publish.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
+                    while !state.dirty && !state.stop {
+                        state = publish.cond.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if state.stop {
+                        break;
+                    }
+                    state.dirty = false;
+                    publish.dirty_fast.store(false, Ordering::SeqCst);
+                    drop(state);
+
                     let Some(registry) = weak.upgrade() else { break; };
-                    registry.publish_changed(&mut seen);
+                    let _ = registry.publish_changed(&mut seen);
                     drop(registry);
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+
+                    // The runtime's reaper writes shader lowerings asynchronously and waits 20 ms
+                    // quiet before flushing pipeline-cache blobs; check a bounded settle burst and
+                    // return to indefinite sleep once the cache directory stops changing.
+                    let mut quiet_rounds = 0u32;
+                    state = publish.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while !state.stop && quiet_rounds < 4 {
+                        let (guard, _) = publish
+                            .cond
+                            .wait_timeout(state, std::time::Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = guard;
+                        if state.stop {
+                            break;
+                        }
+                        if state.dirty {
+                            state.dirty = false;
+                            publish.dirty_fast.store(false, Ordering::SeqCst);
+                            quiet_rounds = 0;
+                        }
+                        drop(state);
+                        let Some(registry) = weak.upgrade() else { return; };
+                        let changed = registry.publish_changed(&mut seen);
+                        drop(registry);
+                        if changed {
+                            quiet_rounds = 0;
+                        } else {
+                            quiet_rounds += 1;
+                        }
+                        state = publish.state.lock().unwrap_or_else(|e| e.into_inner());
+                    }
                 }
             });
         }
         registry
+    }
+    pub fn notify_publish(&self) {
+        if self.shared_writer {
+            self.publish.notify();
+        }
     }
     pub fn reserve(&self, class: rt::IndexClass) -> Option<crate::ownership::Reservation> {
         let slot = match class { rt::IndexClass::Texture => 0, rt::IndexClass::Sampler => 1, _ => return None };
@@ -171,17 +262,23 @@ impl Registry {
     pub fn seed_driver_blobs(&self) {
         let Some(system)=&self.system else { return; };
         let mut remaining=4;
+        let mut imported=false;
         for entry in std::fs::read_dir(system.path().join(runtime_namespace())).into_iter().flatten().flatten() {
             let name=entry.file_name(); let Some(name)=name.to_str() else { continue; };
             let Some(digest)=name.strip_prefix("pipelines-") else { continue; };
             if digest.len()!=64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { continue; }
-            if let Some(bytes)=system.read(&PathBuf::from(runtime_namespace()).join(name),32<<20) { let _=crate::cache_store::import_blob(&self.cache_root,name,&bytes); }
+            if let Some(bytes)=system.read(&PathBuf::from(runtime_namespace()).join(name),32<<20) {
+                if crate::cache_store::import_blob(&self.cache_root,name,&bytes).unwrap_or(false) { imported=true; }
+            }
             remaining-=1; if remaining==0 { break; }
         }
+        if imported { self.notify_publish(); }
     }
     fn seed(&self, name: &str) -> Option<Vec<u8>> {
         let bytes = self.read(name)?;
-        let _ = crate::cache_store::import(&self.cache_root, name, &bytes);
+        if crate::cache_store::import(&self.cache_root, name, &bytes).unwrap_or(false) {
+            self.notify_publish();
+        }
         Some(bytes)
     }
     fn first_lookup(&self, kind: u8, key: Hash256) -> bool {
@@ -217,7 +314,7 @@ impl Registry {
             }
         }
     }
-    fn publish_changed(&self, seen: &mut BTreeMap<PathBuf, std::time::SystemTime>) {
+    fn publish_changed(&self, seen: &mut BTreeMap<PathBuf, std::time::SystemTime>) -> bool {
         let mut directories = vec![self.cache_root.clone()];
         for entry in std::fs::read_dir(&self.cache_root).into_iter().flatten().flatten() {
             let name=entry.file_name(); let Some(name)=name.to_str() else { continue; };
@@ -228,17 +325,20 @@ impl Registry {
             }
         }
         seen.retain(|path, _| directories.contains(path));
+        let mut changed = false;
         for directory in directories {
             let Ok(metadata)=std::fs::symlink_metadata(&directory) else { continue; };
             if !metadata.is_dir() { continue; }
             let Ok(modified)=metadata.modified() else { continue; };
             if seen.get(&directory)==Some(&modified) { continue; }
             seen.insert(directory.clone(),modified);
+            changed = true;
             self.published(&directory);
             for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
                 if entry.file_type().is_ok_and(|kind| kind.is_file()) && !entry.file_name().to_string_lossy().starts_with('.') { self.published(&entry.path()); }
             }
         }
+        changed
     }
     fn published(&self, path: &Path) {
         if self.shared_writer {
@@ -710,7 +810,8 @@ fn publish_permissions(root: &Path, path: &Path) -> Result<(), String> {
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        if self.shared_writer { self.publish_changed(&mut BTreeMap::new()); }
+        self.publish.stop();
+        if self.shared_writer { let _ = self.publish_changed(&mut BTreeMap::new()); }
     }
 }
 
@@ -723,5 +824,36 @@ mod lookup_tests {
         assert!(registry.first_lookup(0,[7;32]));
         assert!(!registry.first_lookup(0,[7;32]));
         assert!(registry.first_lookup(1,[7;32]));
+    }
+    #[test]
+    fn cache_publisher_wakes_on_notify_and_stops_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "nmb-publish-wake-{}-{}",
+            std::process::id(),
+            rt::host_time()
+        ));
+        let entry = root.join("g1/translations/entry");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let previous = crate::system_cache::cache_readable_by_all();
+        crate::system_cache::set_cache_readable_by_all(true);
+        let registry = Registry::new(root.clone());
+        crate::system_cache::set_cache_readable_by_all(previous);
+        std::fs::write(&entry, b"entry").unwrap();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o600)).unwrap();
+        registry.notify_publish();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777 == 0o644 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
