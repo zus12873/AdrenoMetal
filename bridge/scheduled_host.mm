@@ -114,9 +114,42 @@ int main(int argc, char **argv) {
             IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
             dispatch_semaphore_signal(release);
             [cb waitUntilCompleted];
+            // Variant 5: an empty nativePresentation command buffer (useResource:Write with 0 GPU commands)
+            // must also return from waitUntilScheduled while m2v-complete is blocked in an earlier completedHandler.
+            id<MTLCommandBuffer> blocker = [queue commandBuffer];
+            auto blockEntered = dispatch_semaphore_create(0), blockRelease = dispatch_semaphore_create(0);
+            auto emptyReturned = dispatch_semaphore_create(0);
+            [blocker addCompletedHandler:^(id<MTLCommandBuffer>) {
+                dispatch_semaphore_signal(blockEntered);
+                dispatch_semaphore_wait(blockRelease, deadline());
+            }];
+            id<MTLBlitCommandEncoder> bblit = [blocker blitCommandEncoder];
+            [bblit fillBuffer:buffer range:NSMakeRange(0, 16) value:0x11];
+            [bblit endEncoding];
+            [blocker commit];
+            if (dispatch_semaphore_wait(blockEntered, deadline())) {
+                CFRelease(surface);
+                std::puts("FAIL blocker completion never arrived");
+                return 1;
+            }
+            id<MTLCommandBuffer> zeroGpuCb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> comp = [zeroGpuCb computeCommandEncoder];
+            [comp useResource:tex usage:MTLResourceUsageWrite];
+            [comp endEncoding];
+            [zeroGpuCb commit];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                [zeroGpuCb waitUntilScheduled];
+                dispatch_semaphore_signal(emptyReturned);
+            });
+            const bool emptyIndependent =
+                dispatch_semaphore_wait(emptyReturned, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0;
+            dispatch_semaphore_signal(blockRelease);
+            [blocker waitUntilCompleted];
+            [zeroGpuCb waitUntilCompleted];
             CFRelease(surface);
-            if (!independent || !written) {
-                std::printf("FAIL transaction surface sync independent=%d written=%d\n", independent, written);
+            if (!independent || !written || !emptyIndependent) {
+                std::printf("FAIL transaction surface sync independent=%d written=%d emptyIndependent=%d\n",
+                            independent, written, emptyIndependent);
                 return 1;
             }
         }

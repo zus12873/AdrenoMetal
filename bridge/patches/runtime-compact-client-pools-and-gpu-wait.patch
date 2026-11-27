@@ -1,7 +1,16 @@
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index 5fd0842..e942fbc 100644
+index 5fd0842..6ed0192 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -56,7 +56,7 @@ use crate::device::lock;
+ use crate::error::{Error, Limit, Refusal};
+ use crate::floor::{
+     BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, SAMPLERS, SAMPLER_ARRAYS, SAMPLER_ELEMENTS,
+-    SAMPLER_VARIANTS, TEXTURES,
++    TEXTURES,
+ };
+ use crate::Device;
+ use ash::vk;
 @@ -64,6 +64,10 @@ use std::collections::HashMap;
  use std::ops::Range;
  use std::sync::Mutex;
@@ -13,11 +22,13 @@ index 5fd0842..e942fbc 100644
  /// The binding of the sampled-texture array.
  pub(crate) const SAMPLED_BINDING: u32 = 0;
  /// The binding of the storage-texture array.
-@@ -219,19 +223,33 @@ pub(crate) struct Grants {
+@@ -219,19 +223,37 @@ pub(crate) struct Grants {
      /// The first elements of the storage-texture array's runs of level elements no texture holds,
      /// the lowest last.
      runs: Vec<u32>,
 +    textures: u32,
++    variant_cap: u32,
++    level_runs: u32,
  }
  
  impl Grants {
@@ -40,6 +51,8 @@ index 5fd0842..e942fbc 100644
                  .rev()
                  .collect(),
 +            textures,
++            variant_cap: sampler_elements - SAMPLERS,
++            level_runs: levels / LEVEL_RUN,
 +        }
 +    }
 +
@@ -50,7 +63,7 @@ index 5fd0842..e942fbc 100644
          }
      }
  
-@@ -247,7 +265,7 @@ impl Grants {
+@@ -247,7 +269,7 @@ impl Grants {
      /// from now, and an object there before no longer does, as Metal's later texture at a
      /// resource ID takes the ID.
      pub(crate) fn place(&mut self, class: IndexClass, index: u32) -> Result<Placed, Error> {
@@ -59,7 +72,7 @@ index 5fd0842..e942fbc 100644
              return Err(Error::Refused(Refusal::IndicesNotGranted { class, index }));
          }
          self.last += 1;
-@@ -279,7 +297,7 @@ impl Grants {
+@@ -279,7 +301,7 @@ impl Grants {
          first: u32,
          count: u32,
      ) -> Result<IndexGrant, Error> {
@@ -68,15 +81,16 @@ index 5fd0842..e942fbc 100644
          let inside = count > 0
              && first >= range.start
              && first.checked_add(count).is_some_and(|end| end <= range.end);
-@@ -321,6 +339,7 @@ pub(crate) struct Arrays {
+@@ -321,6 +343,8 @@ pub(crate) struct Arrays {
      pub(crate) compare: vk::Sampler,
      /// Whether the sampled-texture array holds the second elements.
      seconds: bool,
 +    pub(crate) textures: u32,
++    pub(crate) level_runs: u32,
      pub(crate) grants: Mutex<Grants>,
      /// The sampler each sampler array's element at each index holds, plain, comparison and
      /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
-@@ -336,14 +355,25 @@ impl Arrays {
+@@ -336,14 +360,25 @@ impl Arrays {
      ///
      /// `device` is live and was made with the floor's features, `nullDescriptor` and the
      /// update-after-bind features among them.
@@ -103,7 +117,7 @@ index 5fd0842..e942fbc 100644
          if arrays.is_err() {
              // SAFETY: nothing else holds what was made.
              unsafe { made.destroy(device, counters) };
-@@ -641,7 +671,7 @@ impl Arrays {
+@@ -641,7 +676,7 @@ impl Arrays {
              vk::DescriptorType::SAMPLED_IMAGE,
              &second,
          )
@@ -112,7 +126,29 @@ index 5fd0842..e942fbc 100644
          // SAFETY: the caller's contract; the binding is update-after-bind and
          // update-unused-while-pending, the element is the index's owner's alone, and a null image
          // view is a null descriptor under `nullDescriptor`.
-@@ -977,8 +1007,18 @@ impl Made {
+@@ -778,8 +813,9 @@ impl Arrays {
+         elements: &[(usize, Option<vk::Sampler>)],
+     ) -> Result<u32, Error> {
+         let mut grants = lock(&self.grants);
++        let variant_cap = grants.variant_cap;
+         let index = (grants.variants.pop()).ok_or(Error::Limit(Limit::LodClampVariants {
+-            max: SAMPLER_VARIANTS,
++            max: variant_cap,
+         }))?;
+         // SAFETY: the caller's contract; no variant held the element, so no work uses it, and the
+         // lock is held.
+@@ -824,8 +860,9 @@ impl Arrays {
+         views: &[vk::ImageView],
+     ) -> Result<u32, Error> {
+         let mut grants = lock(&self.grants);
++        let level_runs = grants.level_runs;
+         let first = (grants.runs.pop()).ok_or(Error::Limit(Limit::LevelElements {
+-            max: LEVEL_ELEMENTS / LEVEL_RUN,
++            max: level_runs,
+         }))?;
+         counters.rise(Gauge::LevelElements);
+         // SAFETY: the caller's contract; no texture held the run, so no work uses it, and the
+@@ -977,8 +1014,18 @@ impl Made {
          device: &ash::Device,
          counters: &Counters,
          seconds: bool,
@@ -132,7 +168,7 @@ index 5fd0842..e942fbc 100644
          let empty = vk::DescriptorSetLayoutCreateInfo::default();
          // SAFETY: the device is live.
          unsafe { supported(device, &empty, 0) }?;
-@@ -986,10 +1026,18 @@ impl Made {
+@@ -986,10 +1033,18 @@ impl Made {
          let empty = unsafe { device.create_descriptor_set_layout(&empty, None) }
              .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
          self.empty = Some(empty);
@@ -152,7 +188,7 @@ index 5fd0842..e942fbc 100644
                  supported(device, info, 1)?;
                  device
                      .create_descriptor_set_layout(info, None)
-@@ -1004,19 +1052,19 @@ impl Made {
+@@ -1004,19 +1059,19 @@ impl Made {
              },
              vk::DescriptorPoolSize {
                  ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -176,7 +212,7 @@ index 5fd0842..e942fbc 100644
              },
          ];
          let info = vk::DescriptorPoolCreateInfo::default()
-@@ -1055,7 +1103,18 @@ impl Made {
+@@ -1055,7 +1110,18 @@ impl Made {
          let compare = default(true)?;
          self.compare = Some(compare);
          // SAFETY: the set is the device's and no command buffer uses it yet.
@@ -196,12 +232,13 @@ index 5fd0842..e942fbc 100644
          Ok(Arrays {
              empty,
              layout,
-@@ -1064,9 +1123,10 @@ impl Made {
+@@ -1064,9 +1130,11 @@ impl Made {
              plain,
              compare,
              seconds,
 -            grants: Mutex::new(Grants::new()),
 +            textures,
++            level_runs: levels / LEVEL_RUN,
 +            grants: Mutex::new(Grants::with_sizes(textures, levels, sampler_elements)),
              samplers: Mutex::new(
 -                vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
@@ -209,7 +246,7 @@ index 5fd0842..e942fbc 100644
              ),
          })
      }
-@@ -1143,6 +1203,7 @@ pub(crate) unsafe fn supported(
+@@ -1143,6 +1211,7 @@ pub(crate) unsafe fn supported(
  /// array's [`sampled_images`], the storage-texture array's level elements past its textures, and
  /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
  /// pipeline's layout names.
@@ -217,7 +254,7 @@ index 5fd0842..e942fbc 100644
  pub(crate) fn layout_counts(seconds: bool) -> [u32; 7] {
      let mut counts = BINDINGS.map(|(_, _, count)| count);
      counts[SAMPLED_BINDING as usize] = sampled_images(seconds);
-@@ -1154,6 +1215,7 @@ pub(crate) fn layout_counts(seconds: bool) -> [u32; 7] {
+@@ -1154,6 +1223,7 @@ pub(crate) fn layout_counts(seconds: bool) -> [u32; 7] {
  }
  
  /// The elements of the sampled-texture array: [`TEXTURES`], twice that with the second elements.
@@ -225,7 +262,7 @@ index 5fd0842..e942fbc 100644
  pub(crate) fn sampled_images(seconds: bool) -> u32 {
      match seconds {
          true => 2 * TEXTURES,
-@@ -1170,10 +1232,13 @@ pub(crate) fn sampled_images(seconds: bool) -> u32 {
+@@ -1170,10 +1240,13 @@ pub(crate) fn sampled_images(seconds: bool) -> u32 {
  ///
  /// `set` is set 1 of `device`, of `sampled` sampled-texture elements, `nullDescriptor` is enabled,
  /// and no other thread writes an element of it meanwhile.
@@ -240,7 +277,7 @@ index 5fd0842..e942fbc 100644
      plain: vk::Sampler,
      compare: vk::Sampler,
  ) {
-@@ -1184,13 +1249,13 @@ unsafe fn fill(
+@@ -1184,13 +1257,13 @@ unsafe fn fill(
      ];
      let storage = vec![
          vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
@@ -258,27 +295,28 @@ index 5fd0842..e942fbc 100644
          write(
              set,
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 93a9b44..5b2dafe 100644
+index 93a9b44..9cf6c93 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -178,6 +178,8 @@ struct CbState {
+@@ -178,6 +178,9 @@ struct CbState {
      encoding: bool,
      /// From its commit until it retires: its pair of timestamp queries, where it took one.
      stamps: Option<Pair>,
-+    /// Progress value of the submission carrying its last segment, once passed to `vkQueueSubmit2`.
-+    submitted_value: u64,
++    /// Progress value of the submission carrying its last segment, once passed to `vkQueueSubmit2`
++    /// (or `Some(0)` when it retired with no GPU work and no prior submission in flight).
++    submitted_value: Option<u64>,
  }
  
  impl CbState {
-@@ -446,6 +448,7 @@ impl CommandBuffer {
+@@ -446,6 +449,7 @@ impl CommandBuffer {
                      times: Times::default(),
                      encoding: false,
                      stamps: None,
-+                    submitted_value: 0,
++                    submitted_value: None,
                  }),
                  changed: Condvar::new(),
              }),
-@@ -803,6 +806,45 @@ impl CommandBuffer {
+@@ -803,6 +807,45 @@ impl CommandBuffer {
          Ok(())
      }
  
@@ -299,7 +337,7 @@ index 93a9b44..5b2dafe 100644
 +        self.send();
 +        let value = {
 +            let mut state = self.state();
-+            while !(state.submitted_value > 0
++            while !(state.submitted_value.is_some()
 +                || matches!(
 +                    state.status,
 +                    CommandBufferStatus::Completed | CommandBufferStatus::Error
@@ -307,13 +345,13 @@ index 93a9b44..5b2dafe 100644
 +            {
 +                state = self.wait(state);
 +            }
-+            if matches!(
-+                state.status,
-+                CommandBufferStatus::Completed | CommandBufferStatus::Error
-+            ) {
-+                return Ok(());
++            match state.status {
++                CommandBufferStatus::Completed | CommandBufferStatus::Error => return Ok(()),
++                _ => match state.submitted_value {
++                    Some(0) | None => return Ok(()),
++                    Some(value) => value,
++                },
 +            }
-+            state.submitted_value
 +        };
 +        if let Some(core) = self.inner.queue.core() {
 +            core.done.wait(&core, value)?;
@@ -324,14 +362,14 @@ index 93a9b44..5b2dafe 100644
      /// Whether this thread is the completion thread of the command buffer's device.
      fn on_completion_thread(&self) -> bool {
          (self.inner.queue.core()).is_some_and(|core| crate::device::on_completion_thread(&core))
-@@ -1701,6 +1743,13 @@ impl CbInner {
+@@ -1701,6 +1744,13 @@ impl CbInner {
          self.changed.notify_all();
      }
  
 +    /// Records the timeline semaphore value of the submission carrying its last segment.
 +    pub(crate) fn note_submitted(&self, value: u64) {
 +        let mut state = lock(&self.state);
-+        state.submitted_value = value;
++        state.submitted_value = Some(value);
 +        self.changed.notify_all();
 +    }
 +
@@ -623,8 +661,61 @@ index 0d1bdc8..21ce1cc 100644
          if let Some(class) = wanted {
              drop(state);
              let made = ahead(&core, class);
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 137fb57..2629a0b 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -25,9 +25,6 @@ use crate::error::Error;
+ use crate::memory::{BlockId, Memory, MemoryClass, SPARSE};
+ use std::sync::Mutex;
+ 
+-/// The length of the blocks a set takes for places no longer than it.
+-const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+-
+ /// One set of blocks.
+ pub(crate) struct Places {
+     blocks: Mutex<Vec<PlaceBlock>>,
+@@ -85,7 +82,7 @@ impl PlaceBlock {
+ /// of `len` bytes taken or freed (`taken`), where it lies in a block of the block length, which
+ /// fills a unit of the pool: a place no longer than that length.
+ fn count_unit(core: &Core, len: u64, taken: bool) {
+-    match (len <= BLOCK_LEN, taken) {
++    match (len <= core.pool.unit_len, taken) {
+         (true, true) => core.counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
+         (true, false) => core.counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
+         (false, _) => {}
+@@ -129,8 +126,9 @@ impl Places {
+     ) -> Result<(Place, Memory), Error> {
+         // A place no longer than the block length goes in a block of that length; a longer one
+         // only in an empty block, the one taken for it, whose bytes past it then stay free.
+-        let serves = |block: &PlaceBlock| match len <= BLOCK_LEN {
+-            true => block.memory.len == BLOCK_LEN,
++        let block_len = core.pool.unit_len;
++        let serves = |block: &PlaceBlock| match len <= block_len {
++            true => block.memory.len == block_len,
+             false => block.live == 0,
+         };
+         let mut blocks = lock(&self.blocks);
+@@ -149,7 +147,7 @@ impl Places {
+             }
+             drop(blocks);
+             let memory =
+-                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock)?;
++                core.take_memory(MemoryClass::Private, len.max(block_len), Site::TextureBlock)?;
+             // A block that spilled out of device-local memory holds no place: textures then take
+             // memory of their own, and a Managed buffer's device copy a Private block of its own.
+             if memory.spilled() {
+@@ -180,7 +178,7 @@ impl Places {
+         let block = &mut blocks[index];
+         block.free.give(place.offset, place.len);
+         block.count(core, place.len, false);
+-        let standard = |block: &PlaceBlock| block.memory.len == BLOCK_LEN;
++        let standard = |block: &PlaceBlock| block.memory.len == core.pool.unit_len;
+         let empty = |block: &PlaceBlock| block.live == 0 && standard(block);
+         let surplus = !standard(block) || blocks.iter().filter(|block| empty(block)).count() > 1;
+         if blocks[index].live == 0 && surplus {
 diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
-index b95dfd7..58f7b08 100644
+index b95dfd7..5f2be0e 100644
 --- a/crates/metal2vulkan-runtime/src/ring.rs
 +++ b/crates/metal2vulkan-runtime/src/ring.rs
 @@ -50,15 +50,21 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -720,6 +811,15 @@ index b95dfd7..58f7b08 100644
          .usage(floor::BUFFER_USAGE)
          .sharing_mode(vk::SharingMode::EXCLUSIVE);
      // SAFETY: the device is live.
+@@ -378,7 +386,7 @@ fn make(core: &Core) -> Result<(RingBlock, u64, Mapping), Error> {
+     match finish(device, &block) {
+         Ok((address, host)) => {
+             // Kept for the device's life: noted, and never freed before its teardown.
+-            (core.spans).made(block.buffer, address, BLOCK, RangeKind::RingBlock);
++            (core.spans).made(block.buffer, address, core.ring.block_len, RangeKind::RingBlock);
+             Ok((block, address, host))
+         }
+         Err(error) => {
 diff --git a/crates/metal2vulkan-runtime/src/staging.rs b/crates/metal2vulkan-runtime/src/staging.rs
 index 22294ef..e4b5998 100644
 --- a/crates/metal2vulkan-runtime/src/staging.rs
@@ -736,7 +836,7 @@ index 22294ef..e4b5998 100644
  /// free.
  pub(crate) struct Ring {
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index f581ccd..725be89 100644
+index f581ccd..5e82e36 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -73,7 +73,7 @@ use crate::memory::{Block, BlockId, Internal};
@@ -808,7 +908,17 @@ index f581ccd..725be89 100644
          } else {
              drop(state);
              // SAFETY: another call made the region first, or the device closed; nothing used this
-@@ -2752,6 +2762,9 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+@@ -2192,6 +2202,9 @@ impl Fifo {
+                 let waited = pending.gpu.fences.waited_through();
+                 pending.value = pending.value.max(in_flight).max(self.behind).max(waited);
+                 self.behind = pending.value;
++                if error.is_none() {
++                    cb.note_submitted(pending.value);
++                }
+                 ended.push((cb, pending, error));
+             }
+         }
+@@ -2752,6 +2765,9 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
              // retires.
              let now = times::host_time();
              for (cb, pending, error) in &mut finished {
@@ -852,7 +962,7 @@ index 857e526..797cb92 100644
  mod on_device {
      use super::refusal;
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index f0f2cf0..5b6ec54 100644
+index f0f2cf0..1e0af88 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -5330,7 +5330,7 @@ pub(crate) trait TextureObject {
@@ -864,3 +974,12 @@ index f0f2cf0..5b6ec54 100644
                  word: self.object().word,
              },
              None => ResourceId::default(),
+@@ -5994,7 +5994,7 @@ pub(crate) trait TextureObject {
+         }
+         if levels > crate::floor::LEVEL_RUN {
+             return Err(Error::Limit(Limit::LevelElements {
+-                max: crate::floor::LEVEL_ELEMENTS / crate::floor::LEVEL_RUN,
++                max: inner.core.arrays.level_runs,
+             }));
+         }
+         let views = match inner.stores() {
