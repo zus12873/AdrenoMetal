@@ -2209,7 +2209,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 @property(nonatomic,strong) NBQueue *queue;
 @property(atomic,copy) NSString *encodeFailure;
 @property(atomic) BOOL committed,failedLocally;
-@property(nonatomic) BOOL nativePresentation;
+@property(nonatomic) BOOL nativePresentation,presentedDrawable;
 @property(atomic) BOOL submitted;   // the runtime has been given the commit (the encoding thread's half of it, -submit)
 @property(nonatomic) uint64_t committedUs;
 @property(nonatomic) uint32_t commitIndex;
@@ -2643,7 +2643,12 @@ static uint64_t encodeCommandOf(id object) {
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {[self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
- if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets)) {
+#if TARGET_OS_OSX
+ const NSUInteger allowed=MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets;
+#else
+ const NSUInteger allowed=MTLBarrierScopeBuffers|MTLBarrierScopeTextures;
+#endif
+ if(scope&~allowed) {
   [self.commandBuffer refuse:@"invalid barrier scope"];return;
  }
  [self barrierAfter:after before:before];
@@ -3716,9 +3721,10 @@ static char kUserDictionaryKey;
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
 // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
-- (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable {self.presentedDrawable=YES;[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {self.presentedDrawable=YES;[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+ self.presentedDrawable=YES;
  [self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];
 }
 - (void)enqueue {
@@ -3924,6 +3930,14 @@ static char kUserDictionaryKey;
  }
  const uint32_t cpuStart=threadCpuUs();
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+ // Clients using presentsWithTransaction=YES (such as Tungsten/Photos) call waitUntilScheduled and then [drawable present]
+ // without presentDrawable:. Without a kernel IOSurface fence, wait for the GPU write itself (ignoring completed handlers so
+ // a handler awaiting this thread cannot deadlock) before handing the surface to WindowServer.
+ if(!self.failedLocally && !isRenderServer() && self.nativePresentation && !self.presentedDrawable &&
+    !getenv("NATIVE_METAL_NO_TX_SYNC")) {
+  if(!nmb_command_buffer_wait_gpu_completed(_handle))
+   NBLOG(@"native-metal: transaction surface GPU wait failed: %@",lastError());
+ }
  {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
@@ -5471,6 +5485,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
   }
  }
+ nmb_device_set_compact_pools(!nativeIsRenderServer() && !getenv("NATIVE_METAL_FULL_POOLS"));
  gDevice=nmb_device_open(loader,cache);
  if(loader)gLoaderPath=loader;
  if(diagOn() && loader) {

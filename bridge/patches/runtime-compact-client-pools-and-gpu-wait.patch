@@ -1,0 +1,866 @@
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 5fd0842..e942fbc 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -64,6 +64,10 @@ use std::collections::HashMap;
+ use std::ops::Range;
+ use std::sync::Mutex;
+ 
++pub(crate) const COMPACT_TEXTURES: u32 = 4_096;
++const COMPACT_LEVEL_ELEMENTS: u32 = 2_048;
++const COMPACT_SAMPLER_ELEMENTS: u32 = SAMPLERS + 500;
++
+ /// The binding of the sampled-texture array.
+ pub(crate) const SAMPLED_BINDING: u32 = 0;
+ /// The binding of the storage-texture array.
+@@ -219,19 +223,33 @@ pub(crate) struct Grants {
+     /// The first elements of the storage-texture array's runs of level elements no texture holds,
+     /// the lowest last.
+     runs: Vec<u32>,
++    textures: u32,
+ }
+ 
+ impl Grants {
++    #[cfg(test)]
+     pub(crate) fn new() -> Grants {
++        Self::with_sizes(TEXTURES, LEVEL_ELEMENTS, SAMPLER_ELEMENTS)
++    }
++
++    pub(crate) fn with_sizes(textures: u32, levels: u32, sampler_elements: u32) -> Grants {
+         Grants {
+-            granted: [Bits::new(TEXTURES), Bits::new(SAMPLERS)],
++            granted: [Bits::new(textures), Bits::new(SAMPLERS)],
+             owners: [HashMap::new(), HashMap::new()],
+             last: 0,
+-            variants: (SAMPLERS..SAMPLER_ELEMENTS).rev().collect(),
+-            runs: (TEXTURES..TEXTURES + LEVEL_ELEMENTS)
++            variants: (SAMPLERS..sampler_elements).rev().collect(),
++            runs: (textures..textures + levels)
+                 .step_by(LEVEL_RUN as usize)
+                 .rev()
+                 .collect(),
++            textures,
++        }
++    }
++
++    fn range(&self, class: IndexClass) -> Range<u32> {
++        match class {
++            IndexClass::Texture => 1..self.textures,
++            IndexClass::Sampler => 1..SAMPLERS,
+         }
+     }
+ 
+@@ -247,7 +265,7 @@ impl Grants {
+     /// from now, and an object there before no longer does, as Metal's later texture at a
+     /// resource ID takes the ID.
+     pub(crate) fn place(&mut self, class: IndexClass, index: u32) -> Result<Placed, Error> {
+-        if !class.range().contains(&index) || !self.bit(class, index) {
++        if !self.range(class).contains(&index) || !self.bit(class, index) {
+             return Err(Error::Refused(Refusal::IndicesNotGranted { class, index }));
+         }
+         self.last += 1;
+@@ -279,7 +297,7 @@ impl Grants {
+         first: u32,
+         count: u32,
+     ) -> Result<IndexGrant, Error> {
+-        let range = class.range();
++        let range = self.range(class);
+         let inside = count > 0
+             && first >= range.start
+             && first.checked_add(count).is_some_and(|end| end <= range.end);
+@@ -321,6 +339,7 @@ pub(crate) struct Arrays {
+     pub(crate) compare: vk::Sampler,
+     /// Whether the sampled-texture array holds the second elements.
+     seconds: bool,
++    pub(crate) textures: u32,
+     pub(crate) grants: Mutex<Grants>,
+     /// The sampler each sampler array's element at each index holds, plain, comparison and
+     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
+@@ -336,14 +355,25 @@ impl Arrays {
+     ///
+     /// `device` is live and was made with the floor's features, `nullDescriptor` and the
+     /// update-after-bind features among them.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) unsafe fn new(
+         device: &ash::Device,
+         counters: &Counters,
+         seconds: bool,
++    ) -> Result<Arrays, Error> {
++        // SAFETY: the caller's contract.
++        unsafe { Self::new_sized(device, counters, seconds, false) }
++    }
++
++    pub(crate) unsafe fn new_sized(
++        device: &ash::Device,
++        counters: &Counters,
++        seconds: bool,
++        compact: bool,
+     ) -> Result<Arrays, Error> {
+         let mut made = Made::default();
+         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-        let arrays = unsafe { made.make(device, counters, seconds) };
++        let arrays = unsafe { made.make(device, counters, seconds, compact) };
+         if arrays.is_err() {
+             // SAFETY: nothing else holds what was made.
+             unsafe { made.destroy(device, counters) };
+@@ -641,7 +671,7 @@ impl Arrays {
+             vk::DescriptorType::SAMPLED_IMAGE,
+             &second,
+         )
+-        .dst_array_element(index + TEXTURES);
++        .dst_array_element(index + self.textures);
+         // SAFETY: the caller's contract; the binding is update-after-bind and
+         // update-unused-while-pending, the element is the index's owner's alone, and a null image
+         // view is a null descriptor under `nullDescriptor`.
+@@ -977,8 +1007,18 @@ impl Made {
+         device: &ash::Device,
+         counters: &Counters,
+         seconds: bool,
++        compact: bool,
+     ) -> Result<Arrays, Error> {
+-        let sampled = sampled_images(seconds);
++        let (textures, levels, sampler_elements) = if compact {
++            (
++                COMPACT_TEXTURES,
++                COMPACT_LEVEL_ELEMENTS,
++                COMPACT_SAMPLER_ELEMENTS,
++            )
++        } else {
++            (TEXTURES, LEVEL_ELEMENTS, SAMPLER_ELEMENTS)
++        };
++        let sampled = if seconds { 2 * textures } else { textures };
+         let empty = vk::DescriptorSetLayoutCreateInfo::default();
+         // SAFETY: the device is live.
+         unsafe { supported(device, &empty, 0) }?;
+@@ -986,10 +1026,18 @@ impl Made {
+         let empty = unsafe { device.create_descriptor_set_layout(&empty, None) }
+             .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
+         self.empty = Some(empty);
++        let mut counts = BINDINGS.map(|(_, _, count)| count);
++        counts[SAMPLED_BINDING as usize] = sampled;
++        counts[STORAGE_BINDING as usize] = textures + levels;
++        counts[UNIFORM_TEXELS_BINDING as usize] = textures;
++        counts[STORAGE_TEXELS_BINDING as usize] = textures;
++        for array in 0..SAMPLER_ARRAYS {
++            counts[(FIRST_SAMPLER_BINDING + array) as usize] = sampler_elements;
++        }
+         // SAFETY: the device is live, with the update-after-bind features of each binding's type
+         // (the floor's).
+         let layout = unsafe {
+-            with_arrays_layout(layout_counts(seconds), |info| {
++            with_arrays_layout(counts, |info| {
+                 supported(device, info, 1)?;
+                 device
+                     .create_descriptor_set_layout(info, None)
+@@ -1004,19 +1052,19 @@ impl Made {
+             },
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::STORAGE_IMAGE,
+-                descriptor_count: TEXTURES + LEVEL_ELEMENTS,
++                descriptor_count: textures + levels,
+             },
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::SAMPLER,
+-                descriptor_count: SAMPLER_ARRAYS * SAMPLER_ELEMENTS,
++                descriptor_count: SAMPLER_ARRAYS * sampler_elements,
+             },
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+-                descriptor_count: TEXTURES,
++                descriptor_count: textures,
+             },
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+-                descriptor_count: TEXTURES,
++                descriptor_count: textures,
+             },
+         ];
+         let info = vk::DescriptorPoolCreateInfo::default()
+@@ -1055,7 +1103,18 @@ impl Made {
+         let compare = default(true)?;
+         self.compare = Some(compare);
+         // SAFETY: the set is the device's and no command buffer uses it yet.
+-        unsafe { fill(device, set, sampled, plain, compare) };
++        unsafe {
++            fill_sized(
++                device,
++                set,
++                sampled,
++                textures,
++                levels,
++                sampler_elements,
++                plain,
++                compare,
++            )
++        };
+         Ok(Arrays {
+             empty,
+             layout,
+@@ -1064,9 +1123,10 @@ impl Made {
+             plain,
+             compare,
+             seconds,
+-            grants: Mutex::new(Grants::new()),
++            textures,
++            grants: Mutex::new(Grants::with_sizes(textures, levels, sampler_elements)),
+             samplers: Mutex::new(
+-                vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
++                vec![[plain, compare, plain]; sampler_elements as usize].into_boxed_slice(),
+             ),
+         })
+     }
+@@ -1143,6 +1203,7 @@ pub(crate) unsafe fn supported(
+ /// array's [`sampled_images`], the storage-texture array's level elements past its textures, and
+ /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
+ /// pipeline's layout names.
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+ pub(crate) fn layout_counts(seconds: bool) -> [u32; 7] {
+     let mut counts = BINDINGS.map(|(_, _, count)| count);
+     counts[SAMPLED_BINDING as usize] = sampled_images(seconds);
+@@ -1154,6 +1215,7 @@ pub(crate) fn layout_counts(seconds: bool) -> [u32; 7] {
+ }
+ 
+ /// The elements of the sampled-texture array: [`TEXTURES`], twice that with the second elements.
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+ pub(crate) fn sampled_images(seconds: bool) -> u32 {
+     match seconds {
+         true => 2 * TEXTURES,
+@@ -1170,10 +1232,13 @@ pub(crate) fn sampled_images(seconds: bool) -> u32 {
+ ///
+ /// `set` is set 1 of `device`, of `sampled` sampled-texture elements, `nullDescriptor` is enabled,
+ /// and no other thread writes an element of it meanwhile.
+-unsafe fn fill(
++unsafe fn fill_sized(
+     device: &ash::Device,
+     set: vk::DescriptorSet,
+     sampled: u32,
++    textures: u32,
++    levels: u32,
++    sampler_elements: u32,
+     plain: vk::Sampler,
+     compare: vk::Sampler,
+ ) {
+@@ -1184,13 +1249,13 @@ unsafe fn fill(
+     ];
+     let storage = vec![
+         vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
+-        (TEXTURES + LEVEL_ELEMENTS) as usize
++        (textures + levels) as usize
+     ];
+     let samplers = |sampler| {
+-        vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]
++        vec![vk::DescriptorImageInfo::default().sampler(sampler); sampler_elements as usize]
+     };
+     let (plains, compares) = (samplers(plain), samplers(compare));
+-    let texels = vec![vk::BufferView::null(); TEXTURES as usize];
++    let texels = vec![vk::BufferView::null(); textures as usize];
+     let writes = [
+         write(
+             set,
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 93a9b44..5b2dafe 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -178,6 +178,8 @@ struct CbState {
+     encoding: bool,
+     /// From its commit until it retires: its pair of timestamp queries, where it took one.
+     stamps: Option<Pair>,
++    /// Progress value of the submission carrying its last segment, once passed to `vkQueueSubmit2`.
++    submitted_value: u64,
+ }
+ 
+ impl CbState {
+@@ -446,6 +448,7 @@ impl CommandBuffer {
+                     times: Times::default(),
+                     encoding: false,
+                     stamps: None,
++                    submitted_value: 0,
+                 }),
+                 changed: Condvar::new(),
+             }),
+@@ -803,6 +806,45 @@ impl CommandBuffer {
+         Ok(())
+     }
+ 
++    /// Waits until the GPU has completed the command buffer's last submission, or the command
++    /// buffer has ended, without waiting for its completed handlers to return.
++    ///
++    /// Err: [`Refusal::InScheduledHandler`] in a scheduled handler; [`Refusal::WaitOnOwnThread`]
++    /// in a completed handler or a listener of its device for one not yet completed or ended;
++    /// [`Error::Vulkan`] (`VK_ERROR_DEVICE_LOST`) where the device is lost first.
++    pub fn wait_until_gpu_completed(&self) -> Result<(), Error> {
++        not_in_scheduled_handler()?;
++        if self.on_completion_thread() {
++            return match self.status() {
++                CommandBufferStatus::Completed | CommandBufferStatus::Error => Ok(()),
++                _ => Err(Error::Refused(Refusal::WaitOnOwnThread)),
++            };
++        }
++        self.send();
++        let value = {
++            let mut state = self.state();
++            while !(state.submitted_value > 0
++                || matches!(
++                    state.status,
++                    CommandBufferStatus::Completed | CommandBufferStatus::Error
++                ))
++            {
++                state = self.wait(state);
++            }
++            if matches!(
++                state.status,
++                CommandBufferStatus::Completed | CommandBufferStatus::Error
++            ) {
++                return Ok(());
++            }
++            state.submitted_value
++        };
++        if let Some(core) = self.inner.queue.core() {
++            core.done.wait(&core, value)?;
++        }
++        Ok(())
++    }
++
+     /// Whether this thread is the completion thread of the command buffer's device.
+     fn on_completion_thread(&self) -> bool {
+         (self.inner.queue.core()).is_some_and(|core| crate::device::on_completion_thread(&core))
+@@ -1701,6 +1743,13 @@ impl CbInner {
+         self.changed.notify_all();
+     }
+ 
++    /// Records the timeline semaphore value of the submission carrying its last segment.
++    pub(crate) fn note_submitted(&self, value: u64) {
++        let mut state = lock(&self.state);
++        state.submitted_value = value;
++        self.changed.notify_all();
++    }
++
+     /// Ended while enqueued and not committed: the commit ends it with `error`.
+     pub(crate) fn end_uncommitted(&self, error: CommandBufferError) {
+         lock(&self.state).ended = Some(error);
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 11cdfaf..36be090 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -468,6 +468,9 @@ pub struct DeviceOptions {
+     /// breach entry that holds no ceiling counts as kept under 0, the default, so on a device
+     /// given 0 every memory breach refuses.
+     pub stage_memory_ceiling: u64,
++    /// Size the device's pool units, staging ring and parameter ring for an ordinary client
++    /// process rather than a compositor, allocating pool units and the staging ring on demand.
++    pub compact_pools: bool,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -689,7 +692,8 @@ impl Device {
+         let window = translator.profile().push_window();
+         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
+         // queues' family, and its push limit holds the window.
+-        let made = unsafe { objects(&device, &capabilities, &counters, window) };
++        let made =
++            unsafe { objects(&device, &capabilities, &counters, window, options.compact_pools) };
+         let (memory_types, done, arrays, layout) = match made {
+             Ok(made) => made,
+             Err(error) => {
+@@ -785,13 +789,14 @@ impl Device {
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
+-        let work = Work::new();
++        let work = Work::new(options.compact_pools);
+         let alignment = memory::buffer_alignment(&device);
+         let pool = Pool::new(
+             options.block_mappings,
+             counters.clone(),
+             granularity,
+             alignment,
++            options.compact_pools,
+         );
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let live = instance.teardowns().live();
+@@ -853,7 +858,7 @@ impl Device {
+             texels,
+             copied_overs: AtomicUsize::new(0),
+             limits,
+-            ring: Ring::new(),
++            ring: Ring::new(options.compact_pools),
+             spans: crate::fault::Spans::default(),
+             ids: Ids::new(),
+             heap_ids: HeapIds::default(),
+@@ -923,6 +928,14 @@ impl Device {
+         self.shared.core.unified_memory
+     }
+ 
++    /// The index range of `class` for this device's descriptor arrays.
++    pub fn index_range(&self, class: crate::IndexClass) -> std::ops::Range<u32> {
++        match class {
++            crate::IndexClass::Texture => 1..self.shared.core.arrays.textures,
++            crate::IndexClass::Sampler => 1..floor::SAMPLERS,
++        }
++    }
++
+     /// `maxThreadgroupMemoryLength`: the device's `maxComputeSharedMemorySize` less the 4-byte
+     /// vote word a kernel's partial-threadgroups variant may take beside its threadgroup memory,
+     /// rounded down to 16, and at most Metal's 32 KiB. A kernel whose threadgroup memory, its own
+@@ -1475,6 +1488,7 @@ unsafe fn objects(
+     capabilities: &floor::Capabilities,
+     counters: &Counters,
+     window: u32,
++    compact: bool,
+ ) -> Result<(floor::MemoryTypes, Done, Arrays, vk::PipelineLayout), Error> {
+     // SAFETY: the caller's contract.
+     let memory_types =
+@@ -1482,7 +1496,9 @@ unsafe fn objects(
+     // SAFETY: the device is live.
+     let made = unsafe { Done::new(device) }.and_then(|mut done| {
+         // SAFETY: the device is live, with the floor's features.
+-        let arrays = match unsafe { Arrays::new(device, counters, capabilities.attachment_reads) } {
++        let arrays = match unsafe {
++            Arrays::new_sized(device, counters, capabilities.attachment_reads, compact)
++        } {
+             Ok(arrays) => arrays,
+             Err(error) => {
+                 // SAFETY: the completion objects are unused.
+@@ -1749,7 +1765,7 @@ impl Drop for Core {
+         self.caches.join_removal();
+         if let Some(region) = self.work.take_region() {
+             self.counters
+-                .fall_by(Gauge::StagingBytes, crate::staging::REGION_LEN);
++                .fall_by(Gauge::StagingBytes, self.work.staging_len());
+             // SAFETY: every upload that copied through it retired, and no call reads it.
+             unsafe { region.free(self) };
+         }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0d1bdc8..21ce1cc 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -39,6 +39,7 @@ use std::time::Duration;
+ /// allocations are short, and a take longer than one pays its own length
+ /// once: the allocation it makes, a long allocation, serves later takes of that length.
+ const ALLOCATION_LEN: u64 = 16 << 20;
++const COMPACT_ALLOCATION_LEN: u64 = 2 << 20;
+ 
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+@@ -636,17 +637,17 @@ struct Allocation {
+ }
+ 
+ impl Allocation {
+-    /// Whether it is a unit allocation, of [`ALLOCATION_LEN`], which any take that fits shares,
++    /// Whether it is a unit allocation, of `unit_len`, which any take that fits shares,
+     /// where a long one, made for a take longer than the unit, serves only a take of its own
+     /// length.
+-    fn unit(&self) -> bool {
+-        self.len <= ALLOCATION_LEN
++    fn unit(&self, unit_len: u64) -> bool {
++        self.len <= unit_len
+     }
+ 
+     /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+     /// for a take of exactly its length.
+-    fn serves(&self, len: u64) -> bool {
+-        !self.retiring && (self.unit() || self.len == len)
++    fn serves(&self, len: u64, unit_len: u64) -> bool {
++        !self.retiring && (self.unit(unit_len) || self.len == len)
+     }
+ }
+ 
+@@ -690,6 +691,8 @@ pub(crate) struct Pool {
+     /// The alignment of a buffer of the pool's usage, which Vulkan holds the same for every such
+     /// buffer.
+     alignment: u64,
++    pub(crate) compact: bool,
++    pub(crate) unit_len: u64,
+     /// For the device tests: each idle allocation the block-maker thread freed, as when it became
+     /// idle, when its free began and when it ended, in nanoseconds of
+     /// [`host_time`](crate::host_time).
+@@ -824,6 +827,7 @@ struct State {
+     /// The bytes of the consumer's blocks in the Private units, the pool's share of
+     /// [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes).
+     unit_take_bytes: u64,
++    unit_len: u64,
+     /// For the device tests: the blocks given back.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     returned: HashSet<BlockId>,
+@@ -923,7 +927,17 @@ impl Pool {
+         counters: Counters,
+         granularity: u64,
+         alignment: u64,
++        compact: bool,
+     ) -> Pool {
++        let unit_len = if compact {
++            COMPACT_ALLOCATION_LEN
++        } else {
++            ALLOCATION_LEN
++        };
++        let mut asked = [true; INTERNALS];
++        if compact {
++            asked[Internal::StagingRegion.index()] = false;
++        }
+         Pool {
+             state: Mutex::new(State {
+                 allocations: [Vec::new(), Vec::new()],
+@@ -933,7 +947,7 @@ impl Pool {
+                 failed: [false, false],
+                 freed_at: [0, 0],
+                 // The device's fixed-size internals: the block-maker thread's first work.
+-                asked: [true; INTERNALS],
++                asked,
+                 making: None,
+                 stop: false,
+                 next_id: 1,
+@@ -942,6 +956,7 @@ impl Pool {
+                 unmapped: false,
+                 idle_bytes: [0, 0],
+                 unit_take_bytes: 0,
++                unit_len,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 returned: HashSet::new(),
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -956,6 +971,8 @@ impl Pool {
+             counters,
+             granule: GRANULE.max(granularity.next_power_of_two()),
+             alignment,
++            compact,
++            unit_len,
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             frees: Mutex::new(Vec::new()),
+         }
+@@ -1194,7 +1211,7 @@ impl Pool {
+         site: Site,
+     ) -> Result<Memory, Error> {
+         let started = crate::host_time();
+-        let mut allocation = make_allocation(core, class, len.max(ALLOCATION_LEN), Some(site))?;
++        let mut allocation = make_allocation(core, class, len.max(self.unit_len), Some(site))?;
+         let made = crate::host_time();
+         allocation.made = (started, made.saturating_sub(started));
+         let bytes = allocation.len;
+@@ -1302,7 +1319,7 @@ impl Pool {
+             // places count in `crate::places`, as its block fills its unit.
+             let (mut units, mut unit_bytes) = (0, 0);
+             for allocation in (state.allocations[index].iter())
+-                .filter(|allocation| allocation.live > 0 && allocation.unit())
++                .filter(|allocation| allocation.live > 0 && allocation.unit(self.unit_len))
+             {
+                 units += 1;
+                 if !allocation.texture {
+@@ -1509,8 +1526,10 @@ impl State {
+     /// free bytes would wait until they ran low; in return a take of up to a unit, the 16 MiB
+     /// ones among them, lands in memory made ahead once the block-maker thread has made it.
+     fn whole(&self, class: MemoryClass) -> bool {
+-        (self.allocations[class.index()].iter())
+-            .any(|allocation| allocation.unit() && !allocation.retiring && allocation.live == 0)
++        let unit_len = self.unit_len;
++        (self.allocations[class.index()].iter()).any(|allocation| {
++            allocation.unit(unit_len) && !allocation.retiring && allocation.live == 0
++        })
+     }
+ 
+     /// The allocation of `class` whose memory is `memory`.
+@@ -1531,8 +1550,9 @@ impl State {
+         align: u64,
+         texture: bool,
+     ) -> Option<(Carve, Option<u64>, bool, bool)> {
++        let unit_len = self.unit_len;
+         let (allocation, base) = (self.allocations[class.index()].iter_mut())
+-            .filter(|allocation| allocation.serves(len))
++            .filter(|allocation| allocation.serves(len, unit_len))
+             .find_map(|allocation| {
+                 let base = allocation.free.take(len, align)?;
+                 Some((allocation, base))
+@@ -1541,7 +1561,7 @@ impl State {
+         allocation.live += 1;
+         allocation.placed += len;
+         allocation.texture |= texture;
+-        let long = !allocation.unit();
++        let long = !allocation.unit(unit_len);
+         if long {
+             allocation.reused = true;
+         }
+@@ -1559,9 +1579,10 @@ impl State {
+     /// A long allocation, which a take longer than the unit made for itself, is never the reserve:
+     /// the rule frees it at its idle age, so it is not held for the device's life.
+     fn aging(&self, class: MemoryClass) -> (Vec<(u64, vk::DeviceMemory)>, u64) {
++        let unit_len = self.unit_len;
+         let idle = (self.allocations[class.index()].iter())
+             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
+-        let reserve = idle.clone().rfind(|allocation| allocation.unit());
++        let reserve = idle.clone().rfind(|allocation| allocation.unit(unit_len));
+         let mut weighed: Vec<(u64, vk::DeviceMemory)> = idle
+             .filter(|allocation| reserve.is_none_or(|reserve| reserve.memory != allocation.memory))
+             .map(|allocation| (allocation.idle_since, allocation.memory))
+@@ -1664,7 +1685,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+ /// `None` where it was not made or not mapped.
+ fn ahead(core: &Core, class: MemoryClass) -> Option<Allocation> {
+     let started = crate::host_time();
+-    let mut allocation = make_allocation(core, class, ALLOCATION_LEN, None).ok()?;
++    let mut allocation = make_allocation(core, class, core.pool.unit_len, None).ok()?;
+     allocation.made = (started, crate::host_time() - started);
+     (core.counters).timed(Part::MakerMake, allocation.len, allocation.made.1, true);
+     if !core.pool.map(&allocation, class, false) {
+@@ -1680,6 +1701,9 @@ fn ahead(core: &Core, class: MemoryClass) -> Option<Allocation> {
+ /// the consumer's first calls. Where one is not made, the block-maker thread tries again after
+ /// the class's next take or give-back.
+ pub(crate) fn stock(core: &Core) {
++    if core.pool.compact {
++        return;
++    }
+     // Made ahead of need, as the block-maker thread's are: counted with them.
+     make_ahead_here(Some(Arc::clone(&core.submit_calls)));
+     for class in MemoryClass::ALL {
+@@ -1772,8 +1796,12 @@ pub(crate) fn run(core: Arc<Core>) {
+             state = pool.lock();
+             continue;
+         }
+-        let wanted = (MemoryClass::ALL.into_iter())
+-            .find(|&class| !state.failed[class.index()] && !state.whole(class));
++        let wanted = (!pool.compact)
++            .then(|| {
++                (MemoryClass::ALL.into_iter())
++                    .find(|&class| !state.failed[class.index()] && !state.whole(class))
++            })
++            .flatten();
+         if let Some(class) = wanted {
+             drop(state);
+             let made = ahead(&core, class);
+diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
+index b95dfd7..58f7b08 100644
+--- a/crates/metal2vulkan-runtime/src/ring.rs
++++ b/crates/metal2vulkan-runtime/src/ring.rs
+@@ -50,15 +50,21 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+ pub(crate) const CHUNK: u64 = 64 * 1024;
+ /// A ring block's length.
+ pub(crate) const BLOCK: u64 = 32 * CHUNK;
++/// A compact ring block's length.
++pub(crate) const COMPACT_BLOCK: u64 = 8 * CHUNK;
+ /// The chunks of a block: a take that leaves fewer free asks the block-maker thread for the
+ /// next block.
+ pub(crate) const SPARE: usize = (BLOCK / CHUNK) as usize;
++/// The free-chunk floor that triggers a background block allocation in compact mode.
++pub(crate) const COMPACT_SPARE: usize = 2;
+ /// The alignment of every write: a parameter block's, and Metal's for `setBytes` data.
+ const ALIGN: u64 = 16;
+ 
+ /// The device's ring.
+ pub(crate) struct Ring {
+     state: Mutex<State>,
++    block_len: u64,
++    spare: usize,
+     /// The nil buffer's address, once asked ([`Ring::nil`]), read with no lock.
+     nil: OnceLock<u64>,
+     /// The zero range's address, once asked ([`Ring::zero`]), read with no lock.
+@@ -119,13 +125,15 @@ pub(crate) struct Placed {
+ impl Ring {
+     /// The ring of a new device, whose first block the block-maker thread makes as its first
+     /// work (`crate::memory::run`).
+-    pub(crate) fn new() -> Ring {
++    pub(crate) fn new(compact: bool) -> Ring {
+         Ring {
+             state: Mutex::new(State {
+                 blocks: Vec::new(),
+                 free: Vec::new(),
+                 next: Next::Maker,
+             }),
++            block_len: if compact { COMPACT_BLOCK } else { BLOCK },
++            spare: if compact { COMPACT_SPARE } else { SPARE },
+             nil: OnceLock::new(),
+             zero: OnceLock::new(),
+             whole: OnceLock::new(),
+@@ -145,7 +153,7 @@ impl Ring {
+         let mut since = None;
+         loop {
+             if let Some(chunk) = state.free.pop() {
+-                let ask = state.next == Next::Unasked && state.free.len() < SPARE;
++                let ask = state.next == Next::Unasked && state.free.len() < self.spare;
+                 if ask {
+                     state.next = Next::Maker;
+                 }
+@@ -176,7 +184,7 @@ impl Ring {
+         state.next = Next::Unasked;
+         self.changed.notify_all();
+         let (block, address, host) = made?;
+-        Ok(state.add(block, address, host))
++        Ok(state.add(block, address, host, self.block_len))
+     }
+ 
+     /// On the block-maker thread: makes the block asked of it ([`Internal::RingBlock`]) and hands
+@@ -188,7 +196,7 @@ impl Ring {
+         state.next = Next::Unasked;
+         self.changed.notify_all();
+         let (block, address, host) = made?;
+-        let first = state.add(block, address, host);
++        let first = state.add(block, address, host, self.block_len);
+         state.free.push(first);
+         Ok(())
+     }
+@@ -310,7 +318,7 @@ impl Ring {
+ impl State {
+     /// Keeps a block made at `address`, mapped at `host`: its chunks but the first are free, and
+     /// the first is the caller's.
+-    fn add(&mut self, block: RingBlock, address: u64, host: Mapping) -> Chunk {
++    fn add(&mut self, block: RingBlock, address: u64, host: Mapping, block_len: u64) -> Chunk {
+         let buffer = block.buffer;
+         self.blocks.push(block);
+         let chunk = |index: u64| Chunk {
+@@ -320,7 +328,7 @@ impl State {
+             buffer,
+             offset: index * CHUNK,
+         };
+-        self.free.extend((1..BLOCK / CHUNK).rev().map(chunk));
++        self.free.extend((1..block_len / CHUNK).rev().map(chunk));
+         chunk(0)
+     }
+ }
+@@ -340,7 +348,7 @@ fn make(core: &Core) -> Result<(RingBlock, u64, Mapping), Error> {
+     core.ring.meet_park();
+     let device = &core.device;
+     let info = vk::BufferCreateInfo::default()
+-        .size(BLOCK)
++        .size(core.ring.block_len)
+         .usage(floor::BUFFER_USAGE)
+         .sharing_mode(vk::SharingMode::EXCLUSIVE);
+     // SAFETY: the device is live.
+diff --git a/crates/metal2vulkan-runtime/src/staging.rs b/crates/metal2vulkan-runtime/src/staging.rs
+index 22294ef..e4b5998 100644
+--- a/crates/metal2vulkan-runtime/src/staging.rs
++++ b/crates/metal2vulkan-runtime/src/staging.rs
+@@ -31,6 +31,10 @@ pub(crate) const SPAN_ALIGN: u64 = 256;
+ /// The staging region's bytes.
+ pub(crate) const REGION_LEN: u64 = 16 << 20;
+ 
++/// The staging region's bytes when [`DeviceOptions::compact_pools`](crate::DeviceOptions::compact_pools)
++/// is enabled.
++pub(crate) const COMPACT_REGION_LEN: u64 = 2 << 20;
++
+ /// The ring's arithmetic: its spans, oldest first, each with the progress value at which it is
+ /// free.
+ pub(crate) struct Ring {
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index f581ccd..725be89 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -73,7 +73,7 @@ use crate::memory::{Block, BlockId, Internal};
+ use crate::over::{self, ExportedOvers, Leans};
+ use crate::queue::QueueInner;
+ use crate::record::{self, Reach, Recorder};
+-use crate::staging::{At, Oldest, Region, Stage, Staging, REGION_LEN};
++use crate::staging::{At, Oldest, Region, Stage, Staging, COMPACT_REGION_LEN, REGION_LEN};
+ use crate::texture::{Homing, Image, OverCopy, TextureInner, TextureObject, Zeroing};
+ use crate::times;
+ use ash::vk;
+@@ -188,6 +188,7 @@ pub(crate) mod waits {
+ /// The submit side: the FIFOs and the upload, and the submit thread's wake-up.
+ pub(crate) struct Work {
+     state: Mutex<WorkState>,
++    staging_len: u64,
+     changed: Condvar,
+     /// A span of the staging region another call held was released, or the device closed or was
+     /// lost: a staging call asleep for it looks again ([`Work::stage`]). Signalled only while one
+@@ -607,8 +608,13 @@ enum Step {
+ }
+ 
+ impl Work {
+-    pub(crate) fn new() -> Work {
++    pub(crate) fn new(compact: bool) -> Work {
+         Work {
++            staging_len: if compact {
++                COMPACT_REGION_LEN
++            } else {
++                REGION_LEN
++            },
+             state: Mutex::new(WorkState {
+                 fifos: Vec::new(),
+                 next_seq: 0,
+@@ -939,7 +945,7 @@ impl Work {
+                 }
+                 self.release_spans(&state);
+                 let spans: u64 = state.unsent().map(|upload| upload.span_bytes).sum();
+-                half = spans >= REGION_LEN / 2;
++                half = spans >= self.staging_len / 2;
+             }
+             Some(Stage::Own(staging)) => upload.held.push(Held::Staging(Arc::clone(staging))),
+             None => {}
+@@ -968,8 +974,12 @@ impl Work {
+     /// Err: [`Error::Quiesced`]; what making the region or the staging buffer can return;
+     /// [`Error::Vulkan`] with `VK_ERROR_DEVICE_LOST` where the device is lost while the call
+     /// waits.
++    pub(crate) fn staging_len(&self) -> u64 {
++        self.staging_len
++    }
++
+     pub(crate) fn stage(&self, core: &Arc<Core>, len: u64, read: bool) -> Result<Stage, Error> {
+-        if len > REGION_LEN {
++        if len > self.staging_len {
+             if self.lock().closed {
+                 return Err(Error::Quiesced);
+             }
+@@ -1077,11 +1087,11 @@ impl Work {
+         if self.lock().region.is_some() {
+             return Ok(());
+         }
+-        let made = Region::new(core, REGION_LEN, Site::StagingRegion)?;
++        let made = Region::new(core, self.staging_len, Site::StagingRegion)?;
+         let mut state = self.lock();
+         if state.region.is_none() && !state.closed {
+             state.region = Some(made);
+-            core.counters.rise_by(Gauge::StagingBytes, REGION_LEN);
++            core.counters.rise_by(Gauge::StagingBytes, self.staging_len);
+         } else {
+             drop(state);
+             // SAFETY: another call made the region first, or the device closed; nothing used this
+@@ -2752,6 +2762,9 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             // retires.
+             let now = times::host_time();
+             for (cb, pending, error) in &mut finished {
++                if error.is_none() {
++                    cb.note_submitted(value);
++                }
+                 if error.is_none() && pending.gpu.schedules_after_submit() {
+                     let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+                     cb.scheduled(now, !scheduled.is_empty());
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index 857e526..797cb92 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -93,6 +93,28 @@ fn an_index_has_one_grant_at_a_time() {
+     grants.grant(class, 15, 1).expect("the next index");
+ }
+ 
++/// Compact grants bound textures by the compact capacity while preserving sampler indices.
++#[test]
++fn compact_grants_bound_textures_by_compact_capacity() {
++    let mut grants = Grants::with_sizes(crate::arrays::COMPACT_TEXTURES, 2048, 4500);
++    let whole = grants
++        .grant(IndexClass::Texture, 1, 4095)
++        .expect("compact texture range");
++    assert_eq!((whole.first, whole.count), (1, 4095));
++    assert_eq!(
++        limit(grants.grant(IndexClass::Texture, 4096, 1)),
++        Limit::IndexRange {
++            class: IndexClass::Texture,
++            first: 4096,
++            count: 1,
++        }
++    );
++    let samplers = grants
++        .grant(IndexClass::Sampler, 1, 3999)
++        .expect("sampler range");
++    assert_eq!((samplers.first, samplers.count), (1, 3999));
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use super::refusal;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index f0f2cf0..5b6ec54 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5330,7 +5330,7 @@ pub(crate) trait TextureObject {
+     fn second_resource_id(&self) -> ResourceId {
+         match self.object().index {
+             Some((index, _)) => ResourceId {
+-                index: index + crate::floor::TEXTURES,
++                index: index + self.object().core.arrays.textures,
+                 word: self.object().word,
+             },
+             None => ResourceId::default(),

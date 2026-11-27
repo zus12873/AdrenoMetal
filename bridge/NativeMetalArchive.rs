@@ -93,7 +93,10 @@ impl Registry {
             buffers: crate::buffer_arena::BufferArena::default(),
             archives: Mutex::default(),
             warmed: Mutex::default(),
-            indices: [crate::ownership::IndexPool::new(rt::IndexClass::Texture), crate::ownership::IndexPool::new(rt::IndexClass::Sampler)],
+            indices: [
+                crate::ownership::IndexPool::with_range(if crate::is_compact_pools() { 1..4_096 } else { rt::IndexClass::Texture.range() }),
+                crate::ownership::IndexPool::new(rt::IndexClass::Sampler),
+            ],
             system: crate::system_cache::system_layer(),
         });
         if registry.shared_writer {

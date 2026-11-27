@@ -76,6 +76,15 @@ use std::time::Duration;
 
 /// The runtime's own example library (validation/fixtures/public/examples/runtime_examples.ll), assembled to AIR at build time.
 static FIXTURE_AIR: &[u8] = include_bytes!(env!("NMB_FIXTURE_AIR"));
+static COMPACT_POOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_compact_pools(compact: bool) {
+    COMPACT_POOLS.store(compact, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_compact_pools() -> bool {
+    COMPACT_POOLS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 unsafe extern "C" {
     /// libkern (libSystem): clean and invalidate the data cache over a range, from user space.
@@ -155,6 +164,7 @@ pub(crate) fn open(loader: &CStr, cache: &CStr) -> Result<(Device, std::sync::Ar
             continue;
         }
         let mut options = DeviceOptions::default();
+        options.compact_pools = COMPACT_POOLS.load(std::sync::atomic::Ordering::Relaxed);
         let runtime_cache = PathBuf::from(cache.to_str().map_err(|e| format!("cache path: {e}"))?).join(crate::archive::runtime_namespace());
         let registry = crate::archive::Registry::new(runtime_cache.clone());
         registry.seed_driver_blobs();
@@ -163,7 +173,7 @@ pub(crate) fn open(loader: &CStr, cache: &CStr) -> Result<(Device, std::sync::Ar
             Ok(device) => {
                 // This frontend owns the full resource-ID namespace of its device.
                 for class in [metal2vulkan_runtime::IndexClass::Texture, metal2vulkan_runtime::IndexClass::Sampler] {
-                    let range = class.range();
+                    let range = device.index_range(class);
                     device.grant_indices(class, range.start, range.end - range.start)
                         .map_err(|e| format!("resource-ID grant: {e:?}"))?;
                 }

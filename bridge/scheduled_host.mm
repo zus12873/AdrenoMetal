@@ -2,6 +2,7 @@
 // A blocked completed handler must not hold waitUntilScheduled. No hardware timing claim:
 // the semaphores create a deterministic distinction between scheduling and completion.
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #include <atomic>
 #include <cstdio>
@@ -65,6 +66,60 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
-        std::puts("PASS: scheduling precedes completion on runtime/serial queues; scheduled waits ignore blocked completed handlers; frontend/runtime refusals announce no scheduling");
+        // Variant 4: transaction-presented IOSurface writes (presentsWithTransaction=YES, no presentDrawable:) wait for
+        // actual GPU surface completion inside waitUntilScheduled without waiting for a blocked completed handler.
+        {
+            NSDictionary *props = @{
+                (id)kIOSurfaceWidth: @64,
+                (id)kIOSurfaceHeight: @64,
+                (id)kIOSurfaceBytesPerElement: @4,
+                (id)kIOSurfaceBytesPerRow: @256,
+                (id)kIOSurfaceAllocSize: @(64 * 256),
+                (id)kIOSurfacePixelFormat: @(0x42475241), // 'BGRA'
+            };
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            if (!surface) {std::puts("FAIL IOSurfaceCreate"); return 2;}
+            IOSurfaceLock(surface, 0, nullptr);
+            std::memset(IOSurfaceGetBaseAddress(surface), 0, 64 * 256);
+            IOSurfaceUnlock(surface, 0, nullptr);
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> tex = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+            if (!tex) {CFRelease(surface); std::puts("FAIL newTextureWithDescriptor:iosurface:"); return 2;}
+
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            auto entered = dispatch_semaphore_create(0), release = dispatch_semaphore_create(0);
+            auto returned = dispatch_semaphore_create(0);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                dispatch_semaphore_signal(entered);
+                dispatch_semaphore_wait(release, deadline());
+            }];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 1.0, 0.0, 1.0); // BGRA: 0, 255, 0, 255
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            [enc endEncoding];
+            [cb commit];
+            if (dispatch_semaphore_wait(entered, deadline())) {CFRelease(surface); std::puts("FAIL surface completion never arrived"); return 1;}
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                [cb waitUntilScheduled];
+                dispatch_semaphore_signal(returned);
+            });
+            const bool independent = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0;
+            IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+            const uint8_t *px = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(surface));
+            const bool written = px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255;
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+            dispatch_semaphore_signal(release);
+            [cb waitUntilCompleted];
+            CFRelease(surface);
+            if (!independent || !written) {
+                std::printf("FAIL transaction surface sync independent=%d written=%d\n", independent, written);
+                return 1;
+            }
+        }
+        std::puts("PASS: scheduling precedes completion on runtime/serial queues; scheduled waits ignore blocked completed handlers; transaction IOSurface writes land before waitUntilScheduled returns");
     }
 }

@@ -54,6 +54,8 @@ bool nmb_system_cache_open(const char *root, const uint32_t *owners, size_t coun
 /* The cache directory of the device opened after this call makes its directories and entries readable by everyone (0755, 0644):
  * the process that fills the system layer through its own directory. */
 void nmb_cache_readable_by_all(bool on);
+/* Size the next opened device's memory pools and rings for an ordinary client process rather than the compositor. */
+void nmb_device_set_compact_pools(bool compact);
 /* Entries read from the system layer and accepted, entries whose contents were refused, levels refused for kind, owner or mode,
  * bytes of the accepted entries. False without a layer. */
 bool nmb_system_cache_counts(uint64_t out[4]);
@@ -368,6 +370,8 @@ bool nmb_command_buffer_enqueue(NmbCommandBuffer *);
 bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *);
 /* Wait for scheduling and scheduled handlers only; false on a refused wait. */
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *);
+/* Wait for the GPU to finish the command buffer's last submission without waiting for completed handlers. */
+bool nmb_command_buffer_wait_gpu_completed(NmbCommandBuffer *);
 /* 0 completed in time, 1 timed out (timeout_ms 0 waits without a bound). */
 int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t timeout_ms);
 /* Metal's MTLCommandBufferStatus (0 not enqueued .. 4 completed, 5 error). */

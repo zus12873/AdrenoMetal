@@ -17,8 +17,11 @@ pub struct IndexPool {
 }
 impl IndexPool {
     pub fn new(class: rt::IndexClass) -> Arc<Self> {
+        Self::with_range(class.range())
+    }
+    pub fn with_range(range: std::ops::Range<u32>) -> Arc<Self> {
         Arc::new(Self {
-            free: Mutex::new(class.range().rev().collect()),
+            free: Mutex::new(range.rev().collect()),
         })
     }
     pub fn reserve(self: &Arc<Self>) -> Option<Reservation> {

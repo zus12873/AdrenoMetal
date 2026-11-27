@@ -174,6 +174,11 @@ pub unsafe extern "C" fn nmb_function_constant_air(length: *mut usize) -> *const
 
 pub struct NmbDevice(Device, std::sync::Arc<crate::archive::Registry>, std::sync::Mutex<NoCopyPages>, std::sync::Arc<Purge>, std::sync::Arc<crate::ycbcr::YCbCrConverter>);
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_set_compact_pools(compact: bool) {
+    crate::set_compact_pools(compact);
+}
+
 /// # Safety
 /// `loader` and `cache` are C strings.
 #[unsafe(no_mangle)]
@@ -2755,6 +2760,14 @@ pub extern "C" fn nmb_command_buffer_on_scheduled(command_buffer: *mut NmbComman
 pub extern "C" fn nmb_command_buffer_wait_scheduled(command_buffer: *mut NmbCommandBuffer) -> bool {
     guard(false, || {
         get(command_buffer)?.0.wait_until_scheduled().map_err(e("wait scheduled"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_wait_gpu_completed(command_buffer: *mut NmbCommandBuffer) -> bool {
+    guard(false, || {
+        get(command_buffer)?.0.wait_until_gpu_completed().map_err(e("wait gpu completed"))?;
         Ok(true)
     })
 }
