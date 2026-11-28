@@ -12,7 +12,10 @@ use metal2vulkan_runtime::Device;
 use crate::texture::{Texture, TextureDescriptor};
 use crate::heap::{Heap, HeapDescriptor, HeapType};
 use crate::resources::{Buffer, PurgeableState, ResourceOptions};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
@@ -273,7 +276,7 @@ pub struct Cell<T: Kind> {
 impl<T: Kind> Cell<T> {
     /// In the device's list from now on, once. Called with `slot`'s lock held.
     fn list(&self) {
-        if self.pinned.load(SeqCst) || self.listed.swap(true, SeqCst) {
+        if self.pinned.load(Acquire) || self.listed.swap(true, Relaxed) {
             return;
         }
         let me: Weak<dyn Candidate> = self.me.clone();
@@ -318,7 +321,7 @@ impl<T: Kind> Cell<T> {
                 counts.out_bytes.fetch_sub(self.bytes, Relaxed);
                 slot.object = Some(made);
                 slot.since = Instant::now();
-                self.out.store(false, SeqCst);
+                self.out.store(false, Release);
                 self.list();
                 return Ok(slot);
             }
@@ -368,7 +371,7 @@ impl<T: Kind> Cell<T> {
             if discardable(now) && !discardable(slot.state) {
                 let counts = &self.purge.counts;
                 counts.declared_bytes.fetch_add(self.bytes, Relaxed);
-                if self.pinned.load(SeqCst) {
+                if self.pinned.load(Acquire) {
                     counts.declared_pinned_bytes.fetch_add(self.bytes, Relaxed);
                 }
             }
@@ -390,21 +393,23 @@ impl<T: Kind> Candidate for Cell<T> {
             // A call is inside the resource.
             Err(TryLockError::WouldBlock) => return Swept::Left(Left::Used, self.bytes),
         };
-        if slot.object.is_none() || !discardable(slot.state) || self.pinned.load(SeqCst) {
-            self.listed.store(false, SeqCst);
+        if slot.object.is_none() || !discardable(slot.state) || self.pinned.load(Acquire) {
+            self.listed.store(false, Relaxed);
             return Swept::Not;
         }
         // Read after the lock is taken: a use counts itself before it takes the lock (`Resource::hold`, `tie`, `pin`), so
         // either it is seen here or it finds the resource discarded and places it again.
+        // Dekker pair with lockless `Resource::hold` (`holds.fetch_add(SeqCst)` then `out.load(SeqCst)`): keep `holds.load`
+        // and `out.store(true)` `SeqCst`, which also acquires `idle_ms` written before `unhold`'s `holds.fetch_sub(Release)`.
         if self.holds.load(SeqCst) != 0 {
             return Swept::Left(Left::Used, self.bytes);
         }
-        if self.ties.load(SeqCst) != 0 {
-            self.listed.store(false, SeqCst);
+        if self.ties.load(Acquire) != 0 {
+            self.listed.store(false, Relaxed);
             return Swept::Left(Left::Tied, self.bytes);
         }
         if cause == Cause::Age {
-            let idle_since = self.purge.start + Duration::from_millis(self.idle_ms.load(SeqCst));
+            let idle_since = self.purge.start + Duration::from_millis(self.idle_ms.load(Relaxed));
             if now.saturating_duration_since(slot.since.max(idle_since)) < idle {
                 return Swept::Left(Left::Young, self.bytes);
             }
@@ -413,7 +418,7 @@ impl<T: Kind> Candidate for Cell<T> {
         slot.state = PurgeableState::Empty;
         slot.since = now;
         slot.lost = true;
-        self.listed.store(false, SeqCst);
+        self.listed.store(false, Relaxed);
         self.out.store(true, SeqCst);
         drop(slot);
         // The runtime's release: the placement is returned once no batch in flight uses it.
@@ -439,11 +444,11 @@ trait Tied: Send + Sync {
 
 impl<T: Kind> Tied for Cell<T> {
     fn tie(&self) {
-        self.ties.fetch_add(1, SeqCst);
+        self.ties.fetch_add(1, Release);
     }
 
     fn untie(&self) {
-        if self.ties.fetch_sub(1, SeqCst) != 1 {
+        if self.ties.fetch_sub(1, AcqRel) != 1 {
             return;
         }
         // The last tie went: a candidate again where it is Volatile or Empty with memory.
@@ -608,8 +613,8 @@ impl<T: Kind> Resource<T> {
     /// The command buffer that held the resource completed, or went without a commit.
     pub fn unhold(&self) {
         if let Resource::Kept(cell) = self {
-            cell.idle_ms.store(cell.purge.now_ms(), SeqCst);
-            cell.holds.fetch_sub(1, SeqCst);
+            cell.idle_ms.store(cell.purge.now_ms(), Relaxed);
+            cell.holds.fetch_sub(1, Release);
         }
     }
 
@@ -617,7 +622,7 @@ impl<T: Kind> Resource<T> {
     /// object is read, so a pointer handed out is the pointer of the placement the resource keeps.
     pub fn pin(&self) {
         if let Resource::Kept(cell) = self {
-            cell.pinned.store(true, SeqCst);
+            cell.pinned.store(true, Release);
         }
     }
 }

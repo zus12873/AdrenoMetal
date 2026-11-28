@@ -1,0 +1,255 @@
+diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
+index a8674d4b5..7d1a623d6 100644
+--- a/crates/metal2vulkan/src/pipeline/color_writes.rs
++++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
+@@ -81,6 +81,19 @@ pub(crate) fn color_writes(
+         .collect()
+ }
+ 
++/// An attachment's channel rules as the lowering reads them: where lane 0 takes the device's
++/// conversion and every other lane takes it too or is absent, every lane is written as computed
++/// and the module notes the conversion once, which lane 0 alone determines.
++pub(crate) fn read_rules(rules: [Option<ChannelWrite>; 4]) -> [Option<ChannelWrite>; 4] {
++    let device = |r: &Option<ChannelWrite>| matches!(r, None | Some(ChannelWrite::Device));
++    match rules {
++        [Some(ChannelWrite::Device), ref rest @ ..] if rest.iter().all(device) => {
++            [Some(ChannelWrite::Device), None, None, None]
++        }
++        _ => rules,
++    }
++}
++
+ /// Whether attachment `attachment` of a pipeline whose color attachments are `colors`
+ /// (alpha-to-coverage on where `alpha_to_coverage`, rounding by `rounding`) on `p` takes a rule of
+ /// Metal's for some channel of the fragment function's output ([`metal_rules`]): its format
+@@ -724,7 +737,13 @@ fn writes_hold(
+     rounding: (bool, TextureWriteRoundingMode),
+     p: &DeviceProfile,
+ ) -> bool {
+-    wanted(fragment, colors, rounding, p) == fragment.interface.io.color_writes
++    let wanted = wanted(fragment, colors, rounding, p);
++    let compiled = &fragment.interface.io.color_writes;
++    let mut attachments = wanted.keys().chain(compiled.keys());
++    attachments.all(|a| {
++        let read = |m: &BTreeMap<u32, [Option<ChannelWrite>; 4]>| m.get(a).copied().map(read_rules);
++        read(compiled) == read(&wanted)
++    })
+ }
+ 
+ /// How attachment `c` takes each channel of a float output; `coverage_alpha` where
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 13108f3f1..5fc3ef598 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -2597,6 +2597,33 @@ fn instanced_attributes(
+     })
+ }
+ 
++/// Color write rules pruned to the attachments `spec` writes or zeroes and normalized to the form
++/// lowering reads (`color_writes::read_rules`). Non-constant render-target indices keep all entries.
++fn read_color_writes(spec: &air::Entry, mut inputs: LowerInputs) -> LowerInputs {
++    use crate::air::abi::{AbiInt, OutputRole};
++    let mut written: BTreeSet<u32> = inputs.zeroed_colors.keys().copied().collect();
++    let mut constant = true;
++    for o in &spec.ep.outputs {
++        match o.role {
++            OutputRole::RenderTarget {
++                attachment: AbiInt::Const(a),
++                ..
++            } => {
++                written.insert(a);
++            }
++            OutputRole::RenderTarget { .. } => constant = false,
++            _ => {}
++        }
++    }
++    if constant {
++        inputs.color_writes.retain(|a, _| written.contains(a));
++    }
++    for rules in inputs.color_writes.values_mut() {
++        *rules = crate::pipeline::color_writes::read_rules(*rules);
++    }
++    inputs
++}
++
+ /// The caller's inputs `i` for the specialized entry `spec`, its object payload kept only where it
+ /// widens an object or mesh function's payload arena (`LoweringInputs::object_payload`): any other
+ /// function, and one whose own arena holds it, compiles as without it. OpenCL mode is kept for a
+@@ -2614,6 +2641,9 @@ fn given_inputs(spec: &air::Entry, i: &LowerInputs) -> LowerInputs {
+         ) && crate::lower::mesh::payload_size(spec)
+             .is_some_and(|own| u64::from(bytes) > crate::memory::arena::payload_bytes(own))
+     });
++    for rules in out.color_writes.values_mut() {
++        *rules = crate::pipeline::color_writes::read_rules(*rules);
++    }
+     out
+ }
+ 
+@@ -2716,7 +2746,7 @@ fn lower_inputs(
+                     })
+                     .collect();
+             }
+-            Ok(key::canonical_inputs(&out))
++            Ok(key::canonical_inputs(&read_color_writes(spec, out)))
+         }
+     }
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index 3e922d596..df7b86b8b 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -140,6 +140,9 @@ pub fn canonical_inputs(inputs: &LowerInputs) -> LowerInputs {
+     // Only a tile function's threadgroup is the tile.
+     out.threadgroup_size_matches_tile_size =
+         inputs.threadgroup_size_matches_tile_size && inputs.tile_attachments.is_some();
++    for rules in out.color_writes.values_mut() {
++        *rules = crate::pipeline::color_writes::read_rules(*rules);
++    }
+     out
+ }
+ 
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 898ceb897..d7cf548d8 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -3281,3 +3281,140 @@ fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
+         );
+     }
+ }
++
++mod read_inputs {
++    use std::collections::BTreeMap;
++
++    use super::*;
++    use crate::cache::VariantKey;
++    use crate::metal::{BlendFactor, PixelFormat};
++    use crate::pipeline::lower_inputs::ChannelWrite;
++
++    fn pipeline(lib: &Library, colors: &[(PixelFormat, bool)]) -> RenderPipelineDescriptor {
++        let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
++            lib.function("stage_io_vertex_position").expect("vertex"),
++        )));
++        d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
++            lib.function("stage_io_fragment_primitive").expect("fragment"),
++        )));
++        for (i, &(format, blended)) in colors.iter().enumerate() {
++            let mut c = ColorAttachmentDescriptor::new(format);
++            if blended {
++                c.blending_enabled = true;
++                c.source_rgb_blend_factor = BlendFactor::SourceAlpha;
++                c.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
++            }
++            d.color_attachments[i] = Some(c);
++        }
++        d
++    }
++
++    #[test]
++    fn a_fragment_key_reads_only_the_attachments_and_channel_rules_its_lowering_reads() {
++        let Some(bc) = fixture("stage_io") else {
++            return;
++        };
++        let dev = device("lavapipe");
++        let lib = Library::from_air(&bc).expect("library");
++        let fragment =
++            FunctionDescriptor::new(lib.function("stage_io_fragment_primitive").expect("fragment"));
++        let keys = |colors: &[(PixelFormat, bool)]| {
++            dev.render_pipeline_key(&pipeline(&lib, colors), &Budget::standard())
++                .expect("keys")
++        };
++        let compiled = |colors: &[(PixelFormat, bool)]| {
++            let inputs = keys(colors).fragment_inputs.expect("fragment inputs");
++            dev.compile_function(&fragment, &inputs, &Budget::standard())
++                .expect("fragment")
++        };
++        let base = [(PixelFormat::BGRA8Unorm, true)];
++        let narrow = [(PixelFormat::R8Unorm, true)];
++        let second = [
++            (PixelFormat::BGRA8Unorm, true),
++            (PixelFormat::BGRA8Unorm, false),
++        ];
++
++        let inputs = keys(&second).fragment_inputs.expect("fragment inputs");
++        assert_eq!(
++            inputs.color_writes.into_iter().collect::<Vec<_>>(),
++            [(0, [Some(ChannelWrite::Device), None, None, None])],
++            "the inputs the lowering reads: color 0's, in its read form"
++        );
++        let want = compiled(&base);
++        for colors in [&narrow[..], &second[..]] {
++            assert_eq!(keys(colors).fragment, keys(&base).fragment, "{colors:?}");
++            assert_eq!(compiled(colors).artifact(), want.artifact(), "{colors:?}");
++            let mut d = pipeline(&lib, colors);
++            let cold = dev.compile_render_pipeline(&d, &Budget::standard());
++            d.fragment = Some(StageSource::Compiled(want.clone()));
++            let taken = dev.compile_render_pipeline(&d, &Budget::standard());
++            match (cold, taken) {
++                (Ok(cold), Ok(taken)) => assert_eq!(taken, cold, "{colors:?}"),
++                (Err(Error::Unsupported(_)), Err(Error::Unsupported(_))) => {}
++                (cold, taken) => panic!("{colors:?}: {cold:?} against {taken:?}"),
++            }
++        }
++        assert_ne!(
++            keys(&[(PixelFormat::RGBA16Float, false)]).fragment,
++            keys(&[(PixelFormat::BGRA8Unorm, false)]).fragment,
++            "a half-float channel rule is read"
++        );
++
++        // Direct compile_function preserves its function_compile_key contract even with extra or
++        // unnormalized color_writes entries.
++        let mut wide_device = LoweringInputs::new();
++        wide_device
++            .color_writes
++            .insert(0, [Some(ChannelWrite::Device); 4]);
++        let mut narrow_device = LoweringInputs::new();
++        narrow_device
++            .color_writes
++            .insert(0, [Some(ChannelWrite::Device), None, None, None]);
++        let c_wide = dev
++            .compile_function(&fragment, &wide_device, &Budget::standard())
++            .expect("wide device");
++        let c_narrow = dev
++            .compile_function(&fragment, &narrow_device, &Budget::standard())
++            .expect("narrow device");
++        assert_eq!(c_wide.key(), &dev.function_compile_key(&fragment, &wide_device));
++        assert_eq!(c_wide.key(), c_narrow.key());
++        assert_eq!(c_wide.artifact(), c_narrow.artifact());
++
++        let mut with_extra = narrow_device.clone();
++        with_extra
++            .color_writes
++            .insert(1, [Some(ChannelWrite::Device), Some(ChannelWrite::Srgb), None, None]);
++        let c_extra = dev
++            .compile_function(&fragment, &with_extra, &Budget::standard())
++            .expect("extra color");
++        assert_eq!(c_extra.key(), &dev.function_compile_key(&fragment, &with_extra));
++    }
++
++    #[test]
++    fn zeroed_color_attachments_stay_in_fragment_color_writes() {
++        let Some(bc) = fixture("stage_io") else {
++            return;
++        };
++        let dev = device("lavapipe");
++        let lib = Library::from_air(&bc).expect("library");
++        let d = pipeline(&lib, &[(PixelFormat::BGRA8Unorm, true)]);
++        let mut variant = VariantKey::default();
++        variant.zeroed_colors = BTreeMap::from([(1, PixelFormat::RGBA8Unorm)]);
++        let keys = dev
++            .render_variant_key(
++                &d,
++                &variant,
++                &Budget::standard(),
++                &crate::pipeline::StageEntries::new(),
++            )
++            .expect("variant keys");
++        let inputs = keys.fragment_inputs.expect("fragment inputs");
++        assert!(
++            inputs.color_writes.contains_key(&1),
++            "zeroed attachment 1 must keep its color_writes entry: {:?}",
++            inputs.color_writes
++        );
++        dev.compile_render_variant(&d, &variant, &Budget::standard())
++            .expect("zeroed color variant compiles and links");
++    }
++}

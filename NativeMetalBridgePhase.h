@@ -56,6 +56,7 @@ static void frontend(Job *job) {
     if (!library || !fcLibrary) {strlcpy(job->error, nmb_last_error(), sizeof job->error); return;}
     job->frontend.mark = mark;
     job->frontendRan = true;
+#if __EXCEPTIONS
     // An exception escaping a worker thread aborts the whole host process (SpringBoard died that way, int-075/083): report it as a failed check.
     @try {
         frontendchecks::run(device, library, fcLibrary, nil, &job->frontend);
@@ -63,6 +64,9 @@ static void frontend(Job *job) {
         ++job->frontend.failed;
         snprintf(job->frontend.first, sizeof job->frontend.first, "exception %.40s", exception.name.UTF8String ?: "?");
     }
+#else
+    frontendchecks::run(device, library, fcLibrary, nil, &job->frontend);
+#endif
 }
 static void *worker(void *arg) {
     Job *job = static_cast<Job *>(arg);

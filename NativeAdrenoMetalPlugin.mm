@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/mount.h>
+#include <os/lock.h>
 #include <os/log.h>
 #include "NativeRenderServer.h"
 #include "SharedShaderCache.h"
@@ -47,10 +48,6 @@
 @interface _MTLDevice : NSObject
 @end
 #endif
-@interface NativeAdrenoMetalDeviceBase : NSObject   // only a lock object for the published mode's one-time setup
-@end
-@implementation NativeAdrenoMetalDeviceBase
-@end
 #if TARGET_OS_OSX
 @interface NativeAdrenoMetalDevice : IOGPUMetalDevice
 #else
@@ -253,23 +250,13 @@ static id clientDevice(unsigned port) {
         mkdir(candidates[i], 0700);
         if (access(candidates[i], W_OK) != 0) continue;
         ++usable;
-        @try {
-            device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
-        } @catch (NSException *exception) {
-            device = nil;
-            lastError = "exception";
-        }
+        device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
         if (!device && !lastError[0]) lastError = nmb_last_error();
     }
     if (!device && !usable) {
         setenv("METAL2VULKAN_SHADER_CACHE_OPTIONAL", "1", 1);
         const char *path = candidates[0][0] ? candidates[0] : candidates[1][0] ? candidates[1] : "/var/mobile/tmp/m2v";
-        @try {
-            device = native_bridge_metal_open(turnip, path, registryID, nullptr);
-        } @catch (NSException *exception) {
-            device = nil;
-            lastError = "exception";
-        }
+        device = native_bridge_metal_open(turnip, path, registryID, nullptr);
         if (!device && !lastError[0]) lastError = nmb_last_error();
     }
     if (!device) clientFailure(port, usable ? "no-device" : "no-cachedir", lastError);
@@ -320,10 +307,18 @@ static void quartzCoreBundleReport() {
     }
 }
 #endif
+struct PluginUnfairLockGuard {
+    os_unfair_lock *lock;
+    explicit PluginUnfairLockGuard(os_unfair_lock &l) : lock(&l) { os_unfair_lock_lock(lock); }
+    ~PluginUnfairLockGuard() { os_unfair_lock_unlock(lock); }
+};
+
 static id deviceForPort(unsigned port) {
     static id device;
     static bool tried;
-    @synchronized([NativeAdrenoMetalDeviceBase class]) {
+    static os_unfair_lock deviceLock = OS_UNFAIR_LOCK_INIT;
+    {
+        PluginUnfairLockGuard guard(deviceLock);
         if (tried) return device;
         tried = true;
         exceptiondiag::start(); // the throw site of an uncaught exception, for the kernel's THROW row (ExceptionDiag.h)
@@ -610,11 +605,7 @@ static id deviceForPort(unsigned port) {
             }
             // What the device writes in the system cache's directory is readable by everyone; in any other, by this user alone.
             native_bridge_metal_system_cache(nullptr, nullptr, 0, i == 6);
-            @try {
-                device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
-            } @catch (NSException *exception) {
-                device = nil;
-            }
+            device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
             if (device) {gpu->mark(0x6810 + i); gCacheDirectory = candidates[i]; gFillsSystemCache = i == 6;}   // which directory served
         }
         if (!device) {
@@ -639,11 +630,7 @@ static id deviceForPort(unsigned port) {
         pthread_create(&scanout, &attributes, [](void *arg) -> void * {
             Gpu *g = static_cast<Gpu *>(arg);
             sleep(3);
-            @try {
-                bridgephase::serveScanout(*g, device);
-            } @catch (NSException *exception) {
-                g->mark(0x68f3);
-            }
+            bridgephase::serveScanout(*g, device);
             return nullptr;
         }, gpu);
         // The cache directory's export to the UFS log only when NativeAdrenoMetal.cacheexport sits beside the bundle: Data persists across
@@ -709,9 +696,12 @@ static id deviceForPort(unsigned port) {
     // The registered device is the frontend's object, not this one: IOGPUMetalDevice's own initializer would open an IOGPU user client.
     // This object is kept, because -[IOGPUMetalDevice dealloc] tears down state its initializer never made.
     static NSMutableArray *kept;
+    static os_unfair_lock keptLock = OS_UNFAIR_LOCK_INIT;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ kept = [NSMutableArray array]; });
-    @synchronized(kept) {[kept addObject:self];}
+    os_unfair_lock_lock(&keptLock);
+    [kept addObject:self];
+    os_unfair_lock_unlock(&keptLock);
     if (!port) return nil;
 #else
     self = [super init];

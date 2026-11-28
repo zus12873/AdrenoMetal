@@ -1,0 +1,128 @@
+diff --git a/crates/metal2vulkan/src/library/function.rs b/crates/metal2vulkan/src/library/function.rs
+index a0c3321ed..81997cd9a 100644
+--- a/crates/metal2vulkan/src/library/function.rs
++++ b/crates/metal2vulkan/src/library/function.rs
+@@ -17,7 +17,7 @@
+ 
+ use std::collections::BTreeMap;
+ use std::ops::Range;
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ use crate::air::abi::Stage as AbiStage;
+ use crate::air::container::{self, ContainerConstant, Library as Container, LibraryFunction};
+@@ -38,15 +38,24 @@ use crate::reflection::{
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Library(Arc<LibraryInner>);
+ 
+-#[derive(Debug, PartialEq, Eq)]
++#[derive(Debug)]
+ struct LibraryInner {
+     bytes: Box<[u8]>,
+-    content_hash: Hash256,
++    /// Computed beside a large metallib's parse ([`parse_hashed`]), else on first [`Library::content_hash`] call.
++    content_hash: OnceLock<Hash256>,
+     functions: Vec<FunctionEntry>,
+     /// What a metallib says of dynamic libraries; a bare module says nothing.
+     dynamic: Dynamic,
+ }
+ 
++impl PartialEq for LibraryInner {
++    fn eq(&self, other: &Self) -> bool {
++        self.bytes == other.bytes && self.functions == other.functions && self.dynamic == other.dynamic
++    }
++}
++
++impl Eq for LibraryInner {}
++
+ /// A library's type, install name, dependencies, and (a dynamic library's) module.
+ #[derive(Debug, PartialEq, Eq)]
+ struct Dynamic {
+@@ -176,7 +185,17 @@ impl Library {
+ 
+     /// SHA-256 of [`Library::bytes`].
+     pub fn content_hash(&self) -> &Hash256 {
+-        &self.0.content_hash
++        self.0
++            .content_hash
++            .get_or_init(|| container::sha256(&self.0.bytes))
++    }
++
++    /// What a compile that links this library reads of its code: its functions' content key. A
++    /// dynamic library's functions all list its one module, whose SHA-256 the toolchain states as
++    /// each one's `HASH` (taken as stated, as every tag is); zero for a library with no function.
++    pub(crate) fn code_identity(&self) -> &Hash256 {
++        const NONE: Hash256 = [0; 32];
++        self.0.functions.first().map_or(&NONE, |f| &f.air_hash)
+     }
+ 
+     /// The number of functions in the table.
+@@ -403,7 +422,10 @@ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result
+     };
+     Ok(Library(Arc::new(LibraryInner {
+         bytes: bytes.into(),
+-        content_hash: whole.unwrap_or_else(|| container::sha256(bytes)),
++        content_hash: match whole {
++            Some(hash) => OnceLock::from(hash),
++            None => OnceLock::new(),
++        },
+         functions,
+         dynamic,
+     })))
+@@ -460,7 +482,7 @@ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
+     }
+     Ok(Library(Arc::new(LibraryInner {
+         bytes: bytes.into(),
+-        content_hash: hash,
++        content_hash: OnceLock::from(hash),
+         functions,
+         dynamic: Dynamic::none(),
+     })))
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index c508e755a..13108f3f1 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -405,14 +405,14 @@ pub(crate) struct DynamicOrder<'a> {
+ }
+ 
+ impl DynamicOrder<'_> {
+-    /// What the compile key reads of the order: each library's install name and content hash,
++    /// What the compile key reads of the order: each library's install name and code identity,
+     /// and the install name not loaded.
+     pub(crate) fn key(&self) -> DynamicKey<'_> {
+         DynamicKey {
+             libraries: self
+                 .libraries
+                 .iter()
+-                .map(|l| (l.install_name(), l.library().content_hash()))
++                .map(|l| (l.install_name(), l.library().code_identity()))
+                 .collect(),
+             unloaded: self.unloaded,
+         }
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index 1fb101fdb..3e922d596 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -79,8 +79,8 @@ impl<'a> LinkedKey<'a> {
+ }
+ 
+ /// What a compile key records of the dynamic libraries a stage links: each library its imports are
+-/// searched in, in order, by install name and content hash, and the first install name no library
+-/// was loaded for.
++/// searched in, in order, by install name and code identity (`Library::code_identity`), and the
++/// first install name no library was loaded for.
+ #[derive(Clone, Debug, Default)]
+ pub struct DynamicKey<'a> {
+     pub libraries: Vec<(&'a str, &'a Hash256)>,
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 4cbc23f03..898ceb897 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -115,6 +115,7 @@ fn from_air_enumerates_every_entry() {
+     let lib = Library::from_air(&bc).expect("library");
+     assert_eq!(lib, Library::parse(&bc).expect("parse"));
+     assert_eq!(lib.content_hash(), &sha256(&bc));
++    assert_eq!(lib.code_identity(), &sha256(&bc));
+     let names: Vec<(&str, FunctionStage)> = lib.functions().map(|f| (f.name, f.stage)).collect();
+     // The fixture declares five vertex and four fragment entries.
+     assert_eq!(names.len(), 9, "{names:?}");

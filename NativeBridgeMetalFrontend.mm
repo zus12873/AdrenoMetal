@@ -11,6 +11,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include "NativeRenderServer.h"
+#include <os/lock.h>
 #include <os/log.h>
 #include <algorithm>
 #include <array>
@@ -354,7 +355,6 @@ struct DetailSpan {
  }
  ~DetailSpan(){if(id){uint64_t end=nowUs();if(announced || end-began>=250)detailPoint(id,kind,2,command,object,function,began,parent,0,0,end);}}
 };
-static uint64_t encodeCommandOf(id);
 static void traceStartWriter();
 // type 5 swap served by the scanout client: {idx, t0 offer arrived, t1 GPU copy returned, t2 swap completed, a sequence, b result}
 extern "C" void NBTraceSwap(uint64_t offered,uint64_t copied,uint64_t completed,uint32_t sequence,uint32_t result) {
@@ -539,11 +539,16 @@ static void noteWaitCaller(uint64_t lr,uint64_t lr2,uint64_t us) {
   if(seen==lr){gWaitCallers[i].n++;gWaitCallers[i].us+=us;return;}
  }
 }
-static std::mutex gCommitLock;
+struct NBUnfairLockGuard {
+ os_unfair_lock *lock;
+ explicit NBUnfairLockGuard(os_unfair_lock &l) : lock(&l) { os_unfair_lock_lock(lock); }
+ ~NBUnfairLockGuard() { os_unfair_lock_unlock(lock); }
+};
+static os_unfair_lock gCommitLock=OS_UNFAIR_LOCK_INIT;
 // Command buffers committed in the last windowUs microseconds (at most the ring's 32): shader priming waits while the render server animates.
 extern "C" unsigned native_bridge_metal_recent_commits(uint64_t windowUs) {
  const uint64_t now=nowUs();unsigned n=0;
- std::lock_guard<std::mutex> lock(gCommitLock);
+ NBUnfairLockGuard lock(gCommitLock);
  for(const CommitRecord &r: gCommitRing)if(r.index && r.committedUs<=now && now-r.committedUs<=windowUs)n++;
  return n;
 }
@@ -1106,6 +1111,7 @@ static std::atomic<uint64_t> gNextTraceObjectID{1};
 // The wait takes a strong snapshot of already-committed buffers; new commits require the
 // caller's usual resource synchronization. Storage dependency checks are in the runtime.
 static NSMutableSet *gInFlight;
+static os_unfair_lock gInFlightLock=OS_UNFAIR_LOCK_INIT;
 static void waitForResource(id resource);
 // Resource SPI the runtime has no state for: no protected content (Metal's default options), and no owner transfer
 // (memory attribution is the kernel driver's, by the importing task), refused as not supported.
@@ -1114,7 +1120,17 @@ static void waitForResource(id resource);
 - (id<MTLHeap>)heap {return _parentHeap;} \
 - (int)setOwnerWithIdentity:(unsigned)identity {(void)identity;return 46; /* KERN_NOT_SUPPORTED */} \
 - (void)waitUntilComplete {waitForResource(self);}
-@interface NBBuffer : NBObject
+@interface NBBuffer : NBObject {
+@public
+ NmbBuffer *_handle;
+ const void *_hostImportAddress;
+ MTLResourceOptions _options;
+ void *_wrapped;
+ id<MTLHeap> _parentHeap;
+ NSUInteger _heapOffset;
+ IOSurfaceRef _importedSurface;
+ uint32_t _importPermissions;
+}
 @property(nonatomic) NmbBuffer *handle;
 @property(nonatomic) MTLResourceOptions options;
 @property(nonatomic) void *wrapped;
@@ -1124,7 +1140,20 @@ static void waitForResource(id resource);
 @property(nonatomic) IOSurfaceRef importedSurface;
 @property(nonatomic) uint32_t importPermissions;
 @end
-@interface NBTexture : NBObject
+@interface NBTexture : NBObject {
+@public
+ NmbTexture *_handle;
+ uint32_t _pvrtc;
+ NmbTextureDescriptor _descriptor;
+ NBBuffer *_buffer;
+ IOSurfaceRef _surface;
+ NSUInteger _surfacePlane;
+ NSUInteger _offset,_rowBytes;
+ id<MTLTexture> _parent;
+ id<MTLHeap> _parentHeap;
+ NSUInteger _heapOffset;
+ BOOL _counted;
+}
 @property(nonatomic) NmbTexture *handle;
 @property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)
 - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
@@ -1154,6 +1183,10 @@ static void releaseBlock(void *context,void *pointer,uint64_t length) {
 static void releaseSurface(void *context,void *,uint64_t) {DetailSpan timing(7,(uintptr_t)context);gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
 @implementation NBBuffer {
  uint8_t _purgeCounted;   // which of gPurgeable[3] and [4] counts its bytes (0: neither)
+}
+- (void)setHandle:(NmbBuffer *)handle {
+ _handle=handle;
+ _hostImportAddress=handle?nmb_buffer_host_import_address(handle):nullptr;
 }
 - (BOOL)isAliasable {return nmb_buffer_is_aliasable(_handle);}
 - (void)makeAliasable {if(!nmb_buffer_make_aliasable(_handle))NBLOG(@"native-metal: buffer makeAliasable: %@",lastError());}
@@ -1292,22 +1325,20 @@ struct ScanoutSurfaceState {
  uint32_t seed;
  bool gpuClean;
 };
-static std::mutex gScanoutSurfaceLock;
+static os_unfair_lock gScanoutSurfaceLock=OS_UNFAIR_LOCK_INIT;
 // Under gScanoutSurfaceLock. Never destroyed: completion/submit threads may touch it during exit.
 static auto &gScanoutSurfaces=*new std::unordered_map<uint32_t,ScanoutSurfaceState>;
-static const void *bufferHostImportAddress(NBBuffer *buffer) {
- if(!buffer || !buffer.handle)return nullptr;
- return nmb_buffer_host_import_address(buffer.handle);
+static inline const void *bufferHostImportAddress(NBBuffer *__unsafe_unretained buffer) {
+ return buffer?buffer->_hostImportAddress:nullptr;
 }
-static const void *textureHostImportAddress(NBTexture *texture) {
- if(!texture)return nullptr;
- return bufferHostImportAddress([texture backingBuffer]);
+static inline const void *textureHostImportAddress(NBTexture *__unsafe_unretained texture) {
+ return (texture && texture->_buffer)?texture->_buffer->_hostImportAddress:nullptr;
 }
 static void invalidateScanoutSurface(IOSurfaceRef surface) {
  if(!surface)return;
  const uint32_t id=IOSurfaceGetID(surface);
  if(!id)return;
- std::lock_guard<std::mutex> lock(gScanoutSurfaceLock);
+ NBUnfairLockGuard lock(gScanoutSurfaceLock);
  gScanoutSurfaces.erase(id);
 }
 static void trimHeldImports(bool all,bool immediate=false) {
@@ -1321,7 +1352,7 @@ static void trimHeldImports(bool all,bool immediate=false) {
  }
  std::vector<NBBuffer *> gone;
  {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,gone,0,!immediate);}
- if(all){std::lock_guard<std::mutex> lock(gScanoutSurfaceLock);gScanoutSurfaces.clear();}
+ if(all){NBUnfairLockGuard lock(gScanoutSurfaceLock);gScanoutSurfaces.clear();}
  gone.clear();   // the imports' last frontend references go here, outside the lock
 }
 extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false,true);}
@@ -1826,10 +1857,17 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
 - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
                                     error:(NSError **)error;
 @end
-@interface NBArgumentEncoder : NBObject
+@interface NBArgumentEncoder : NBObject {
+@public
+ NmbArgumentEncoder *_handle;
+}
 @property(nonatomic) NmbArgumentEncoder *handle;
 @end
-@interface NBFunction : NBObject
+@interface NBFunction : NBObject {
+@public
+ NmbFunction *_handle;
+ os_unfair_lock _lock;
+}
 @property(nonatomic) NmbFunction *handle;
 @property(nonatomic,copy) NSString *sourceName;
 @property(nonatomic,copy) NSString *name;
@@ -1910,16 +1948,15 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) 
 // _MTLFunction's bitCodeHash (32 bytes), read by the stitched-library path (createStitchingScriptHash): a digest naming this function
 // object, its name and a serial no other function in the process has.
 - (const void *)bitCodeHash {
- @synchronized(self) {
-  if(!_bitCodeHashData) {
-   static std::atomic<uint64_t> serial;
-   NSData *text=[[NSString stringWithFormat:@"%@#%llu",_name,(unsigned long long)++serial] dataUsingEncoding:NSUTF8StringEncoding];
-   NSMutableData *digest=[NSMutableData dataWithLength:CC_SHA256_DIGEST_LENGTH];
-   CC_SHA256(text.bytes,(CC_LONG)text.length,(unsigned char *)digest.mutableBytes);
-   _bitCodeHashData=digest;
-  }
-  return _bitCodeHashData.bytes;
+ NBUnfairLockGuard guard(_lock);
+ if(!_bitCodeHashData) {
+  static std::atomic<uint64_t> serial;
+  NSData *text=[[NSString stringWithFormat:@"%@#%llu",_name,(unsigned long long)++serial] dataUsingEncoding:NSUTF8StringEncoding];
+  NSMutableData *digest=[NSMutableData dataWithLength:CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(text.bytes,(CC_LONG)text.length,(unsigned char *)digest.mutableBytes);
+  _bitCodeHashData=digest;
  }
+ return _bitCodeHashData.bytes;
 }
 - (MTLFunctionOptions)options {return MTLFunctionOptionNone;}
 - (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}
@@ -2191,7 +2228,23 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  });
  return found;
 }
-@interface NBComputePipeline : NBObject
+#define NB_DEFINE_IS_CLASS(fnName, ClsName) \
+[[maybe_unused]] static inline bool fnName(__unsafe_unretained id obj) { \
+ if(!obj)return false; \
+ static Class cached=Nil; \
+ Class cls=cached; \
+ if(__builtin_expect(!cls,0)){cls=[ClsName class];cached=cls;} \
+ Class got=object_getClass(obj); \
+ return __builtin_expect(got==cls,1) || [obj isKindOfClass:cls]; \
+}
+NB_DEFINE_IS_CLASS(nbIsBuffer,NBBuffer)
+NB_DEFINE_IS_CLASS(nbIsTexture,NBTexture)
+NB_DEFINE_IS_CLASS(nbIsFunction,NBFunction)
+
+@interface NBComputePipeline : NBObject {
+@public
+ NmbComputePipeline *_handle;
+}
 @property(nonatomic) NmbComputePipeline *handle;
 @end
 @implementation NBComputePipeline
@@ -2200,7 +2253,12 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
 - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
 @end
-@interface NBRenderPipeline : NBObject
+@interface NBRenderPipeline : NBObject {
+@public
+ NmbRenderPipeline *_handle;
+ NSString *_dumpInfo;
+ uint32_t _stateFormat;
+}
 @property(nonatomic) NmbRenderPipeline *handle;
 @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its functions, formats and vertex layout
 @property(nonatomic) uint32_t stateFormat;   // its colour 0 pixel format (the DF rows)
@@ -2214,10 +2272,18 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  return s[0];
 }
 @end
-@interface NBSampler : NBObject
+@interface NBSampler : NBObject {
+@public
+ NmbSampler *_handle;
+ NmbSamplerDescriptor _descriptor;
+ os_unfair_lock _lock;
+}
 @property(nonatomic) NmbSampler *handle;
 @property(nonatomic) NmbSamplerDescriptor descriptor;   // what made it, for a binding that replaces its LOD clamps
 @end
+NB_DEFINE_IS_CLASS(nbIsComputePipeline,NBComputePipeline)
+NB_DEFINE_IS_CLASS(nbIsRenderPipeline,NBRenderPipeline)
+NB_DEFINE_IS_CLASS(nbIsSampler,NBSampler)
 @implementation NBSampler {
  NSMutableDictionary<NSString *,NBSampler *> *_clamped;
 }
@@ -2229,15 +2295,14 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (NBSampler *)withLodMin:(float)lodMin max:(float)lodMax {
  if(lodMin==_descriptor.lod_min && lodMax==_descriptor.lod_max)return self;
  NSString *key=[NSString stringWithFormat:@"%a %a",lodMin,lodMax];
- @synchronized(self) {
-  if(!_clamped || _clamped.count>=64)_clamped=[NSMutableDictionary dictionary];
-  if(NBSampler *found=_clamped[key])return found;
-  NmbSamplerDescriptor d=_descriptor;d.lod_min=lodMin;d.lod_max=lodMax;
-  NmbSampler *handle=nmb_sampler_new(gDevice,&d);
-  if(!handle){NBLOG(@"native-metal: sampler with LOD clamps refused: %@",lastError());return nil;}
-  NBSampler *sampler=[NBSampler new];sampler.handle=handle;sampler.descriptor=d;_clamped[key]=sampler;
-  return sampler;
- }
+ NBUnfairLockGuard guard(_lock);
+ if(!_clamped || _clamped.count>=64)_clamped=[NSMutableDictionary dictionary];
+ if(NBSampler *found=_clamped[key])return found;
+ NmbSamplerDescriptor d=_descriptor;d.lod_min=lodMin;d.lod_max=lodMax;
+ NmbSampler *handle=nmb_sampler_new(gDevice,&d);
+ if(!handle){NBLOG(@"native-metal: sampler with LOD clamps refused: %@",lastError());return nil;}
+ NBSampler *sampler=[NBSampler new];sampler.handle=handle;sampler.descriptor=d;_clamped[key]=sampler;
+ return sampler;
 }
 @end
 @implementation NBArgumentEncoder
@@ -2245,23 +2310,23 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (NSUInteger)encodedLength {return nmb_argument_encoder_encoded_length(_handle);}
 - (NSUInteger)alignment {return nmb_argument_encoder_alignment(_handle);}
 - (void)setArgumentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
- if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){NBLOG(@"native-metal: foreign argument buffer");return;}
- if(!nmb_argument_encoder_set_argument_buffer(_handle,[(NBBuffer *)buffer handle],offset))
+ if(buffer && !nbIsBuffer((id)buffer)){NBLOG(@"native-metal: foreign argument buffer");return;}
+ if(!nmb_argument_encoder_set_argument_buffer(_handle,buffer?((NBBuffer *)buffer)->_handle:nullptr,offset))
   NBLOG(@"native-metal: setArgumentBuffer: %@",lastError());
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
- if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){NBLOG(@"native-metal: foreign buffer argument");return;}
- if(!nmb_argument_encoder_set_buffer(_handle,[(NBBuffer *)buffer handle],offset,index))
+ if(buffer && !nbIsBuffer((id)buffer)){NBLOG(@"native-metal: foreign buffer argument");return;}
+ if(!nmb_argument_encoder_set_buffer(_handle,buffer?((NBBuffer *)buffer)->_handle:nullptr,offset,index))
   NBLOG(@"native-metal: encode buffer argument: %@",lastError());
 }
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
- if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){NBLOG(@"native-metal: foreign texture argument");return;}
- if(!nmb_argument_encoder_set_texture(_handle,[(NBTexture *)texture handle],index))
+ if(texture && !nbIsTexture((id)texture)){NBLOG(@"native-metal: foreign texture argument");return;}
+ if(!nmb_argument_encoder_set_texture(_handle,texture?((NBTexture *)texture)->_handle:nullptr,index))
   NBLOG(@"native-metal: encode texture argument: %@",lastError());
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
- if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){NBLOG(@"native-metal: foreign sampler argument");return;}
- if(!nmb_argument_encoder_set_sampler(_handle,[(NBSampler *)sampler handle],index))
+ if(sampler && !nbIsSampler((id)sampler)){NBLOG(@"native-metal: foreign sampler argument");return;}
+ if(!nmb_argument_encoder_set_sampler(_handle,sampler?((NBSampler *)sampler)->_handle:nullptr,index))
   NBLOG(@"native-metal: encode sampler argument: %@",lastError());
 }
 - (void *)constantDataAtIndex:(NSUInteger)index {
@@ -2270,7 +2335,10 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  return data;
 }
 @end
-@interface NBDepthStencil : NBObject
+@interface NBDepthStencil : NBObject {
+@public
+ NmbDepthStencil *_handle;
+}
 @property(nonatomic) NmbDepthStencil *handle;
 @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its depth test and write
 @end
@@ -2279,7 +2347,10 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @end
 
 // ---- events and fences ----
-@interface NBEvent : NBObject
+@interface NBEvent : NBObject {
+@public
+ NmbEvent *_handle;
+}
 @property(nonatomic) NmbEvent *handle;
 @end
 @implementation NBEvent
@@ -2289,15 +2360,15 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @end
 static void notified(void *context,uint64_t value);
 @implementation NBSharedEvent
-- (uint64_t)signaledValue {return nmb_shared_event_value(self.handle);}
-- (void)setSignaledValue:(uint64_t)value {nmb_shared_event_set_value(self.handle,value);}
-- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {BOOL result=nmb_shared_event_wait(self.handle,value,milliseconds);return result;}
+- (uint64_t)signaledValue {return nmb_shared_event_value(_handle);}
+- (void)setSignaledValue:(uint64_t)value {nmb_shared_event_set_value(_handle,value);}
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {BOOL result=nmb_shared_event_wait(_handle,value,milliseconds);return result;}
 // The block runs on the listener's dispatch queue (Metal's contract); the bridge's listener thread only forwards it there.
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
  if(!block)return;
  dispatch_queue_t queue=listener.dispatchQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
  NSArray *job=@[self,queue,[block copy]];
- if(!nmb_shared_event_notify(self.handle,value,notified,(__bridge_retained void *)job)) {
+ if(!nmb_shared_event_notify(_handle,value,notified,(__bridge_retained void *)job)) {
   (void)(__bridge_transfer NSArray *)(__bridge void *)job;
   NBLOG(@"native-metal: notifyListener refused: %@",lastError());
  }
@@ -2313,9 +2384,15 @@ static void notified(void *context,uint64_t value) {
  id<MTLSharedEvent> event=job[0];MTLSharedEventNotificationBlock block=job[2];
  dispatch_async(job[1],^{block(event,value);});
 }
-@interface NBFence : NBObject
+@interface NBFence : NBObject {
+@public
+ NmbFence *_handle;
+}
 @property(nonatomic) NmbFence *handle;
 @end
+NB_DEFINE_IS_CLASS(nbIsDepthStencil,NBDepthStencil)
+NB_DEFINE_IS_CLASS(nbIsEvent,NBEvent)
+NB_DEFINE_IS_CLASS(nbIsFence,NBFence)
 @implementation NBFence
 - (void)dealloc {DetailSpan timing(15,(uintptr_t)_handle);nmb_fence_release(_handle);}
 @end
@@ -2394,25 +2471,46 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  }
  if(manifest)fclose(manifest);
 }
-@interface NBHeap : NBObject
+@interface NBHeap : NBObject {
+@public
+ NmbHeap *_handle;
+}
 @property(nonatomic) NmbHeap *handle;
 @property(nonatomic) MTLResourceOptions options;
 @property(nonatomic) MTLHeapType heapType;
 @end
+NB_DEFINE_IS_CLASS(nbIsHeap,NBHeap)
 
 @interface NBCommandBuffer : NBObject {
 @public
+ NmbCommandBuffer *_handle;
+ os_unfair_lock _lock;
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
  uint64_t createdUs;
  uint64_t traceNumber;
  uint32_t createCpu,createTid,commitCpu,commitTid;
+ uint32_t _commitIndex;
+ uint64_t _committedUs;
  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
+ BOOL _nativePresentation,_presentedDrawable;
+ BOOL _dumpReadback,_dumpCapture;
+ uint32_t _dumpPasses,_dumpKernels;
+ NSMutableSet *_surfaces;
+ NSMutableSet *_resourceOwners;
+ NSMutableArray *_dumpTargets,*_dumpPending;
  std::vector<WatchedSource> watched;
- std::unordered_map<uintptr_t,uint32_t> hostAccess;
+ const void *hostPtrs[64];
+ uint32_t hostModes[64];
+ uint32_t hostCount;
  bool unscopedHostAccess;
  std::vector<std::pair<uint32_t,uint32_t>> scanoutCandidates;
  const void *_recentOwned[4];
  uint32_t _recentOwnedAt;
+ const void *_recentSurfaces[4];
+ uint32_t _recentSurfacesAt;
+ NmbEncoder *_inlineEncoders[32];
+ uint32_t _inlineEncoderCount;
+ std::deque<NmbEncoder *> _extraEncoders;
 }
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
@@ -2469,8 +2567,19 @@ struct SingleSampleCopy {
  uint64_t sourceLevel,sourceSlice,destinationLevel,destinationSlice;
  std::array<uint64_t,3> sourceOrigin,destinationOrigin,size;
 };
-@interface NBEncoder : NBObject
-@property(nonatomic) NmbEncoder *handle;
+@interface NBEncoder : NBObject {
+@public
+ NmbEncoder **_slot;
+ NBCommandBuffer *_commandBuffer;
+ std::vector<SingleSampleCopy> _resolveCopies;
+ NSMutableArray *_dumpEntries;
+ NSMutableDictionary *_dumpBound;
+ id _dumpPipeline,_dumpDepth;
+ uint32_t _dumpDraws;
+ NSMutableArray *_dumpRuns;
+ uint32_t _drawIndex;
+}
+- (NmbEncoder *)handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
 @property(nonatomic) std::vector<SingleSampleCopy> resolveCopies;
 @property(nonatomic,strong) NSMutableArray *dumpEntries;   // its NATIVE_METAL_DUMP_CB targets, given its label at endEncoding
@@ -2484,6 +2593,8 @@ struct SingleSampleCopy {
 - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value;
 - (void)noteDraw;
 @end
+NB_DEFINE_IS_CLASS(nbIsCommandBuffer,NBCommandBuffer)
+NB_DEFINE_IS_CLASS(nbIsEncoder,NBEncoder)
 // NATIVE_METAL_DUMP_CB=FIRST[:COUNT]: the app's command buffers FIRST..FIRST+COUNT-1 (counted from 1, the plugin's own readbacks left
 // out) have what they rendered read back after them, by a command buffer of the plugin's own on the same queue: every render pass's
 // attachments and every texture a kernel could write, in the order first met. For each, standard error gets its channels' minimum,
@@ -2498,16 +2609,20 @@ static std::pair<uint32_t,uint32_t> dumpRange() {
  }();
  return range;
 }
+static const bool gDumpEnabled=dumpRange().first!=0;
 // Whether a command buffer being encoded now may be one to dump: its number is not known until it commits, and others may commit first.
-static bool dumpMaybe(NBCommandBuffer *commandBuffer) {
+static bool dumpMaybeSlow(NBCommandBuffer *__unsafe_unretained commandBuffer) {
  const auto range=dumpRange();
- if(!range.first || commandBuffer.dumpReadback)return false;
- if(commandBuffer.dumpCapture)return true;
+ if(!range.first || commandBuffer->_dumpReadback)return false;
+ if(commandBuffer->_dumpCapture)return true;
  const uint64_t next=gAppCommits.load()+1;
  const bool capture=next+16>=range.first && next<(uint64_t)range.first+range.second;
  // Keep a selected buffer's complete encoding when other buffers commit before it.
  if(capture)commandBuffer.dumpCapture=YES;
  return capture;
+}
+static inline bool dumpMaybe(NBCommandBuffer *__unsafe_unretained commandBuffer) {
+ return __builtin_expect(gDumpEnabled,0) && commandBuffer && dumpMaybeSlow(commandBuffer);
 }
 static bool dumpAtPassEnd() {
  static const bool enabled=getenv("NATIVE_METAL_DUMP_PASS")!=nullptr;
@@ -2759,19 +2874,39 @@ template<class F> static void encodeLater(F &&work,const char *label,uint32_t li
  encodeLaterRaw(TracedEncodeCall<Closure>{std::optional<Closure>(std::forward<F>(work)),label,line,
                 ++gDetailSequence,command,0,nowUs()});
 }
-#define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
+#define ENCODE_POD(cmdPtr, ...) encodeLater((__VA_ARGS__),__func__,__LINE__,__builtin_expect(diagOn(),0)?(cmdPtr)->traceNumber:0)
+static inline bool checkEncoderOp(NBCommandBuffer *__unsafe_unretained cmd,bool ok,const char *what) {
+ if(__builtin_expect(!ok,0))[cmd refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
+ return ok;
+}
+static inline NmbEncoder **allocEncoderSlot(NBCommandBuffer *__unsafe_unretained cb) {
+ if(__builtin_expect(cb->_inlineEncoderCount<32,1)) {
+  NmbEncoder **slot=&cb->_inlineEncoders[cb->_inlineEncoderCount++];
+  *slot=nullptr;
+  return slot;
+ }
+ cb->_extraEncoders.push_back(nullptr);
+ return &cb->_extraEncoders.back();
+}
+static inline void recordCommandSurface(NBCommandBuffer *__unsafe_unretained cb,NBTexture *__unsafe_unretained tex) {
+ const void *raw=(__bridge const void *)tex;
+ if(raw==cb->_recentSurfaces[0] || raw==cb->_recentSurfaces[1] ||
+    raw==cb->_recentSurfaces[2] || raw==cb->_recentSurfaces[3])return;
+ cb->_recentSurfaces[cb->_recentSurfacesAt++&3u]=raw;
+ [cb->_surfaces addObject:tex];
+}
 // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
 static std::mutex gRuntimeHandleLock;
 static void waitForResource(id resource) {
  encodeDrain();   // every committed command buffer's uses recorded
  const uint64_t began=nowUs();
- NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
+ NSArray *pending;{NBUnfairLockGuard lock(gInFlightLock);pending=gInFlight.allObjects;}
  for(NBCommandBuffer *commandBuffer in pending) {
   int dependency=-1;
   {
    std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
-   if([resource isKindOfClass:[NBBuffer class]])dependency=nmb_command_buffer_uses_buffer(commandBuffer.handle,[(NBBuffer *)resource handle]);
-   else if([resource isKindOfClass:[NBTexture class]])dependency=nmb_command_buffer_uses_texture(commandBuffer.handle,[(NBTexture *)resource handle]);
+   if(nbIsBuffer(resource))dependency=nmb_command_buffer_uses_buffer(commandBuffer->_handle,((NBBuffer *)resource)->_handle);
+   else if(nbIsTexture(resource))dependency=nmb_command_buffer_uses_texture(commandBuffer->_handle,((NBTexture *)resource)->_handle);
   }
   gResourceChecks++;
   // An unknown result retains the old conservative wait. False means no matching storage
@@ -2787,11 +2922,11 @@ static void waitForResource(id resource) {
 // Which pipeline formats draw into which pass targets (telemetry DF rows): a pass key (colour 0 format, load action, a surface, a big target)
 // with the bound pipeline's colour 0 format, counted at each pipeline bind. A state format that is not its target's is the case plain Metal
 // stores with the target's byte order (BGRA8 exchanges bytes 0 and 2).
-static std::mutex gPassFormatLock;
+static os_unfair_lock gPassFormatLock=OS_UNFAIR_LOCK_INIT;
 static struct {uint64_t key,n;} gPassFormatRows[32];
 static unsigned gPassFormatCount;
 static void noteFormats(uint64_t key) {
- std::lock_guard<std::mutex> lock(gPassFormatLock);
+ NBUnfairLockGuard lock(gPassFormatLock);
  for(unsigned i=0;i<gPassFormatCount;i++)if(gPassFormatRows[i].key==key){gPassFormatRows[i].n++;return;}
  if(gPassFormatCount<32){gPassFormatRows[gPassFormatCount].key=key;gPassFormatRows[gPassFormatCount].n=1;gPassFormatCount++;}
 }
@@ -2816,15 +2951,17 @@ static void writeDrawStats() {
  }
  fclose(f);
 }
-static uint64_t encodeCommandOf(id object) {
- if([object isKindOfClass:[NBCommandBuffer class]])return ((NBCommandBuffer *)object)->traceNumber;
- if([object isKindOfClass:[NBEncoder class]])return ((NBEncoder *)object).commandBuffer->traceNumber;
- return 0;
-}
 @implementation NBEncoder {
  std::unique_ptr<DrawStateNote> _drawNote;
 }
-- (void)dealloc {DetailSpan timing(16,(uintptr_t)_handle);if(_handle)nmb_encoder_discard(_handle);}
+- (NmbEncoder *)handle {return _slot?*_slot:nullptr;}
+- (void)dealloc {
+ DetailSpan timing(16,(uintptr_t)(_slot?*_slot:nullptr));
+ if(NmbEncoder **slot=_slot) {
+  _slot=nullptr;
+  encodeLaterRaw([slot](){if(NmbEncoder *h=*slot){*slot=nullptr;nmb_encoder_discard(h);}});
+ }
+}
 // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
 - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
  if(!_drawNote)_drawNote.reset(new DrawStateNote);
@@ -2841,30 +2978,38 @@ static uint64_t encodeCommandOf(id object) {
  if(++gDSDraws%2000==0)writeDrawStats();
 }
 - (bool)check:(bool)ok what:(const char *)what {
- if(!ok)[_commandBuffer refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
- return ok;
+ return checkEncoderOp(_commandBuffer,ok,what);
 }
 - (BOOL)holdIndirectResource:(id<MTLResource>)resource {
- if(self.commandBuffer.committed){[self.commandBuffer refuse:@"resource declaration after commit"];return NO;}
- if(![(id)resource isKindOfClass:[NBBuffer class]] && ![(id)resource isKindOfClass:[NBTexture class]]) {
-  [self.commandBuffer refuse:@"foreign or nil indirect resource"];return NO;
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(cmd.committed,0)){[cmd refuse:@"resource declaration after commit"];return NO;}
+ const bool isBuf=nbIsBuffer((id)resource),isTex=!isBuf && nbIsTexture((id)resource);
+ if(__builtin_expect(!isBuf && !isTex,0)) {
+  [cmd refuse:@"foreign or nil indirect resource"];return NO;
  }
- [self.commandBuffer own:resource];
- if([(id)resource isKindOfClass:[NBTexture class]] && ((NBTexture *)resource).surface)
-  [self.commandBuffer.surfaces addObject:resource];
+ [cmd own:resource];
+ if(isTex && ((NBTexture *)resource)->_surface)
+  recordCommandSurface(cmd,(NBTexture *)resource);
  return YES;
 }
 - (void)declareResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
  if(![self holdIndirectResource:resource])return;
- if([(id)resource isKindOfClass:[NBTexture class]]) {
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ NmbBuffer *bh=nullptr;NmbTexture *th=nullptr;
+ if(nbIsTexture((id)resource)) {
   NBTexture *tex=(NBTexture *)resource;
-  if(usage&MTLResourceUsageWrite)[self.commandBuffer noteSurfaceWrite:tex];
-  if(tex.surface)if(const void *addr=textureHostImportAddress(tex))
-   [self.commandBuffer noteHostAddress:addr mode:(usage&MTLResourceUsageWrite)?3u:1u];
+  th=tex->_handle;
+  if(usage&MTLResourceUsageWrite)[cmd noteSurfaceWrite:tex];
+  if(tex->_surface)if(const void *addr=textureHostImportAddress(tex))
+   [cmd noteHostAddress:addr mode:(usage&MTLResourceUsageWrite)?3u:1u];
+ } else {
+  bh=((NBBuffer *)resource)->_handle;
  }
- NBBuffer *buffer=[(id)resource isKindOfClass:[NBBuffer class]]?(NBBuffer *)resource:nil;
- NBTexture *texture=[(id)resource isKindOfClass:[NBTexture class]]?(NBTexture *)resource:nil;
- ENCODE([self check:nmb_encoder_use_resource(self.handle,buffer.handle,texture.handle,usage,stages) what:"useResource"]);
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_encoder_use_resource(_slot?*_slot:nullptr,bh,th,usage,stages),"useResource");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,bh,th,usage,stages](){
+  checkEncoderOp(cmd,nmb_encoder_use_resource(slot?*slot:nullptr,bh,th,usage,stages),"useResource");
+ }));
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
  [self declareResource:resource usage:usage stages:0];
@@ -2877,23 +3022,34 @@ static uint64_t encodeCommandOf(id object) {
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count
                usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
- if(count && !resources){[self.commandBuffer refuse:@"nil resource array"];return;}
+ if(count && !resources){[_commandBuffer refuse:@"nil resource array"];return;}
  for(NSUInteger i=0;i<count;++i)[self declareResource:resources[i] usage:usage stages:stages];
 }
 - (void)useHeap:(id<MTLHeap>)heap {[self useHeap:heap stages:0];}
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heaps count:(NSUInteger)count {[self useHeaps:heaps count:count stages:0];}
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
- if(self.commandBuffer.committed){[self.commandBuffer refuse:@"heap declaration after commit"];return;}
- if(![(id)heap isKindOfClass:[NBHeap class]]){[self.commandBuffer refuse:@"foreign or nil heap"];return;}
- [self.commandBuffer own:heap];
- ENCODE([self check:nmb_encoder_use_heap(self.handle,self.commandBuffer.handle,[(NBHeap *)heap handle],stages) what:"useHeap"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(cmd.committed,0)){[cmd refuse:@"heap declaration after commit"];return;}
+ if(__builtin_expect(!nbIsHeap((id)heap),0)){[cmd refuse:@"foreign or nil heap"];return;}
+ [cmd own:heap];
+ NmbCommandBuffer *ch=cmd->_handle;NmbHeap *hh=((NBHeap *)heap)->_handle;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_encoder_use_heap(_slot?*_slot:nullptr,ch,hh,stages),"useHeap");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,ch,hh,stages](){
+  checkEncoderOp(cmd,nmb_encoder_use_heap(slot?*slot:nullptr,ch,hh,stages),"useHeap");
+ }));
 }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
- if(count && !heaps){[self.commandBuffer refuse:@"nil heap array"];return;}
+ if(count && !heaps){[_commandBuffer refuse:@"nil heap array"];return;}
  for(NSUInteger i=0;i<count;++i)[self useHeap:heaps[i] stages:stages];
 }
 - (void)barrierAfter:(MTLRenderStages)after before:(MTLRenderStages)before {
- ENCODE([self check:nmb_encoder_memory_barrier(self.handle,after,before) what:"memoryBarrier"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_encoder_memory_barrier(_slot?*_slot:nullptr,after,before),"memoryBarrier");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,after,before](){
+  checkEncoderOp(cmd,nmb_encoder_memory_barrier(slot?*slot:nullptr,after,before),"memoryBarrier");
+ }));
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {[self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
@@ -2903,7 +3059,7 @@ static uint64_t encodeCommandOf(id object) {
  const NSUInteger allowed=MTLBarrierScopeBuffers|MTLBarrierScopeTextures;
 #endif
  if(scope&~allowed) {
-  [self.commandBuffer refuse:@"invalid barrier scope"];return;
+  [_commandBuffer refuse:@"invalid barrier scope"];return;
  }
  [self barrierAfter:after before:before];
 }
@@ -2912,33 +3068,53 @@ static uint64_t encodeCommandOf(id object) {
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count
                       afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
- if(count && !resources){[self.commandBuffer refuse:@"nil barrier resource array"];return;}
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(count && !resources){[cmd refuse:@"nil barrier resource array"];return;}
  for(NSUInteger i=0;i<count;++i) {
   if(![self holdIndirectResource:resources[i]])return;
-  if([(id)resources[i] isKindOfClass:[NBTexture class]] && ((NBTexture *)resources[i]).surface)
+  if(nbIsTexture((id)resources[i]) && ((NBTexture *)resources[i])->_surface)
    if(const void *addr=textureHostImportAddress((NBTexture *)resources[i]))
-    [self.commandBuffer noteHostAddress:addr mode:3u];
+    [cmd noteHostAddress:addr mode:3u];
  }
  [self barrierAfter:after before:before];
 }
 - (void)endEncoding {
- if(self.label.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=self.label;
- if(_dumpDraws)dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u: %u draws %@",_commandBuffer.dumpPasses,_dumpDraws,self.label?:@""]);
- if(_dumpRuns.count>1 || _dumpDraws>6)for(NSArray *run in _dumpRuns)
-  dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u run: draws %@..%lu | %@ | depth %@",_commandBuffer.dumpPasses,run[2],
-                           (unsigned long)([run[2] unsignedIntegerValue]+[run[3] unsignedIntegerValue]-1),run[0],run[1]]);
- ENCODE(NmbEncoder *handle=self->_handle;self->_handle=nullptr;
-        if(!handle){[self->_commandBuffer refuse:@"endEncoding twice"];return;}
-        if(![self check:nmb_encoder_end(handle) what:"endEncoding"])return;
-        if(!self->_resolveCopies.empty()) {
-         NmbEncoder *blit=nmb_blit_encoder_new(self->_commandBuffer.handle);
-         if(!blit){[self check:false what:"single-sample resolve"];return;}
-         for(const auto &c:self->_resolveCopies)
-          [self check:nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
-            c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data()) what:"single-sample resolve"];
-         [self check:nmb_encoder_end(blit) what:"single-sample resolve end"];
-         self->_resolveCopies.clear();
-        });
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(_dumpEntries!=nil,0) && self.label.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=self.label;
+ if(__builtin_expect(_dumpDraws!=0,0)) {
+  dumpLine(cmd,[NSString stringWithFormat:@"pass %u: %u draws %@",cmd->_dumpPasses,_dumpDraws,self.label?:@""]);
+  if(_dumpRuns.count>1 || _dumpDraws>6)for(NSArray *run in _dumpRuns)
+   dumpLine(cmd,[NSString stringWithFormat:@"pass %u run: draws %@..%lu | %@ | depth %@",cmd->_dumpPasses,run[2],
+                            (unsigned long)([run[2] unsignedIntegerValue]+[run[3] unsignedIntegerValue]-1),run[0],run[1]]);
+ }
+ NmbEncoder **slot=_slot;_slot=nullptr;
+ if(__builtin_expect(_resolveCopies.empty(),1)) {
+  if(!gEncodeThread || onEncodeQueue()) {
+   NmbEncoder *h=slot?*slot:nullptr;if(slot)*slot=nullptr;
+   if(!h){[cmd refuse:@"endEncoding twice"];return;}
+   checkEncoderOp(cmd,nmb_encoder_end(h),"endEncoding");
+   return;
+  }
+  ENCODE_POD(cmd,([slot,cmd](){
+   NmbEncoder *h=slot?*slot:nullptr;if(slot)*slot=nullptr;
+   if(__builtin_expect(!h,0)){[cmd refuse:@"endEncoding twice"];return;}
+   checkEncoderOp(cmd,nmb_encoder_end(h),"endEncoding");
+  }));
+ } else {
+  NmbCommandBuffer *ch=cmd->_handle;
+  std::vector<SingleSampleCopy> copies=std::move(_resolveCopies);
+  ENCODE_POD(cmd,([slot,cmd,ch,copies=std::move(copies)](){
+   NmbEncoder *h=slot?*slot:nullptr;if(slot)*slot=nullptr;
+   if(__builtin_expect(!h,0)){[cmd refuse:@"endEncoding twice"];return;}
+   if(!checkEncoderOp(cmd,nmb_encoder_end(h),"endEncoding"))return;
+   NmbEncoder *blit=nmb_blit_encoder_new(ch);
+   if(!blit){checkEncoderOp(cmd,false,"single-sample resolve");return;}
+   for(const auto &c:copies)
+    checkEncoderOp(cmd,nmb_blit_copy_texture(blit,c.source,c.sourceSlice,c.sourceLevel,c.sourceOrigin.data(),c.size.data(),
+      c.destination,c.destinationSlice,c.destinationLevel,c.destinationOrigin.data()),"single-sample resolve");
+   checkEncoderOp(cmd,nmb_encoder_end(blit),"single-sample resolve end");
+  }));
+ }
  encodeFlush();
 }
 - (void)insertDebugSignpost:(NSString *)s {(void)s;}
@@ -2964,7 +3140,7 @@ static uint64_t encodeCommandOf(id object) {
   [_dumpRuns addObject:[NSMutableArray arrayWithObjects:pipeline,depth,@(_dumpDraws+1),@1,nil]];
  }
  if(!dumpShown(++_dumpDraws) && !dumpMatched(pipeline))return;
- dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u draw %u: %@ | %@ | depth %@",_commandBuffer.dumpPasses,_dumpDraws,what,
+ dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u draw %u: %@ | %@ | depth %@",_commandBuffer->_dumpPasses,_dumpDraws,what,
                           [_dumpPipeline dumpInfo]?:@"no pipeline",_dumpDepth?[_dumpDepth dumpInfo]:@"none"]);
  for(NSNumber *key in [_dumpBound.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
   const uint32_t k=key.unsignedIntValue;id value=_dumpBound[key];
@@ -2972,13 +3148,13 @@ static uint64_t encodeCommandOf(id object) {
   const uint32_t stage=(k>>8)&3,kind=(k>>8)>>2;
   NSString *where=[NSString stringWithFormat:@"  %s %s %u",stage==1?"vertex":stage==2?"fragment":"kernel",kind==1?"texture":kind==2?"sampler":"",
                    k&0xff];
-  if(kind==1 && [value isKindOfClass:[NBTexture class]]) {
-   NBTexture *t=value;const NmbTextureDescriptor d=t.descriptor;
+  if(kind==1 && nbIsTexture(value)) {
+   NBTexture *t=value;const NmbTextureDescriptor d=t->_descriptor;
    dumpLine(_commandBuffer,[NSString stringWithFormat:@"%@: type %llu f%llu %llux%llux%llu array %llu mips %llu%@",where,(unsigned long long)d.type,
                             (unsigned long long)d.format,(unsigned long long)d.width,(unsigned long long)d.height,(unsigned long long)d.depth,
                             (unsigned long long)d.array_length,(unsigned long long)d.levels,t.label.length?[@" " stringByAppendingString:t.label]:@""]);
-  } else if(kind==2 && [value isKindOfClass:[NBSampler class]]) {
-   const NmbSamplerDescriptor d=[(NBSampler *)value descriptor];
+  } else if(kind==2 && nbIsSampler(value)) {
+   const NmbSamplerDescriptor d=((NBSampler *)value)->_descriptor;
    dumpLine(_commandBuffer,[NSString stringWithFormat:@"%@: min %llu mag %llu mip %llu address %llu,%llu,%llu compare %llu lod %g..%g",where,
                             (unsigned long long)d.min_filter,(unsigned long long)d.mag_filter,(unsigned long long)d.mip_filter,
                             (unsigned long long)d.s_address,(unsigned long long)d.t_address,(unsigned long long)d.r_address,
@@ -2996,74 +3172,123 @@ static uint64_t encodeCommandOf(id object) {
 }
 // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
- if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
- if(buffer)[_commandBuffer own:buffer];
- if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
- if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
- ENCODE([self check:nmb_encoder_set_buffer(self->_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(buffer && !nbIsBuffer((id)buffer),0)){[cmd refuse:@"foreign buffer"];return;}
+ if(buffer)[cmd own:buffer];
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
+ if(__builtin_expect(dumpMaybe(cmd),0))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
+ NmbBuffer *bh=buffer?((NBBuffer *)buffer)->_handle:nullptr;
+ const uint32_t idx=(uint32_t)index;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_encoder_set_buffer(_slot?*_slot:nullptr,stage,bh,offset,idx),"setBuffer");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,stage,bh,offset,idx](){
+  checkEncoderOp(cmd,nmb_encoder_set_buffer(slot?*slot:nullptr,stage,bh,offset,idx),"setBuffer");
+ }));
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
- if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
- if(gDrawStats)[self noteState:kDSTexture key:stage<<8|(uint32_t)index object:(__bridge const void *)texture value:0];
- static const bool captureInputs=getenv("NATIVE_METAL_DUMP_INPUTS")!=nullptr;
- const bool captureInput=stage==2 && captureInputs;
- if(texture && ((stage==0 && (texture.usage&MTLTextureUsageShaderWrite)) || captureInput) && dumpMaybe(_commandBuffer)) {
-  if(!_dumpEntries)_dumpEntries=[NSMutableArray array];
-  if(!_commandBuffer.dumpTargets)_commandBuffer.dumpTargets=[NSMutableArray array];
-  const NSUInteger before=_commandBuffer.dumpTargets.count;
-  dumpNote(_commandBuffer,_commandBuffer.dumpTargets,texture,0,0,
-           captureInput?[NSString stringWithFormat:@"pass %u input texture %lu",_commandBuffer.dumpPasses,(unsigned long)index]:
-                        [NSString stringWithFormat:@"kernel %u texture %lu",_commandBuffer.dumpKernels,(unsigned long)index]);
-  if(_commandBuffer.dumpTargets.count>before)[_dumpEntries addObject:_commandBuffer.dumpTargets.lastObject];
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(texture && !nbIsTexture((id)texture),0)){[cmd refuse:@"foreign texture"];return;}
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSTexture key:stage<<8|(uint32_t)index object:(__bridge const void *)texture value:0];
+ NBTexture *__unsafe_unretained tex=(NBTexture *)texture;
+ if(__builtin_expect(dumpMaybe(cmd),0)) {
+  static const bool captureInputs=getenv("NATIVE_METAL_DUMP_INPUTS")!=nullptr;
+  const bool captureInput=stage==2 && captureInputs;
+  if(tex && ((stage==0 && (tex->_descriptor.usage&MTLTextureUsageShaderWrite)) || captureInput)) {
+   if(!_dumpEntries)_dumpEntries=[NSMutableArray array];
+   if(!cmd->_dumpTargets)cmd->_dumpTargets=[NSMutableArray array];
+   const NSUInteger before=cmd->_dumpTargets.count;
+   dumpNote(cmd,cmd->_dumpTargets,texture,0,0,
+            captureInput?[NSString stringWithFormat:@"pass %u input texture %lu",cmd->_dumpPasses,(unsigned long)index]:
+                         [NSString stringWithFormat:@"kernel %u texture %lu",cmd->_dumpKernels,(unsigned long)index]);
+   if(cmd->_dumpTargets.count>before)[_dumpEntries addObject:cmd->_dumpTargets.lastObject];
+  }
+  [self dumpBind:texture index:index stage:stage+4];
  }
- if(texture){
-  [_commandBuffer own:texture];
-  if(texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))
-   [_commandBuffer noteSurfaceWrite:(NBTexture *)texture];
+ NmbTexture *th=nullptr;
+ if(tex) {
+  th=tex->_handle;
+  const uint64_t usage=tex->_descriptor.usage;
+  [cmd own:texture];
+  if(usage==MTLTextureUsageUnknown || (usage&MTLTextureUsageShaderWrite))
+   if(tex->_surface)cmd->_nativePresentation=YES;
+  if(tex->_surface) {
+   recordCommandSurface(cmd,tex);
+   const uint32_t mode=(stage==0 || stage==3 || usage==MTLTextureUsageUnknown || (usage&MTLTextureUsageShaderWrite))?3u:1u;
+   if(const void *addr=textureHostImportAddress(tex))
+    [cmd noteHostAddress:addr mode:mode];
+  }
+  if(__builtin_expect(gWatchSources,0))[cmd watchTexture:tex];
  }
- [self dumpBind:texture index:index stage:stage+4];
- if(texture && [(NBTexture *)texture surface]) {
-  [_commandBuffer.surfaces addObject:texture];
-  const uint32_t mode=(stage==0 || stage==3 || texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite))?3u:1u;
-  if(const void *addr=textureHostImportAddress((NBTexture *)texture))
-   [_commandBuffer noteHostAddress:addr mode:mode];
- }
- if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
- ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+ const uint32_t idx=(uint32_t)index;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_encoder_set_texture(_slot?*_slot:nullptr,stage,th,idx),"setTexture");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,stage,th,idx](){
+  checkEncoderOp(cmd,nmb_encoder_set_texture(slot?*slot:nullptr,stage,th,idx),"setTexture");
+ }));
 }
 - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
- if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
- if(sampler)[_commandBuffer own:sampler];
- [self dumpBind:sampler index:index stage:stage+8];
- if(gDrawStats)[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
- ENCODE([self check:nmb_encoder_set_sampler(self->_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(sampler && !nbIsSampler((id)sampler),0)){[cmd refuse:@"foreign sampler"];return;}
+ if(sampler)[cmd own:sampler];
+ if(__builtin_expect(dumpMaybe(cmd),0))[self dumpBind:sampler index:index stage:stage+8];
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
+ NmbSampler *sh=sampler?((NBSampler *)sampler)->_handle:nullptr;
+ const uint32_t idx=(uint32_t)index;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_encoder_set_sampler(_slot?*_slot:nullptr,stage,sh,idx),"setSamplerState");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,stage,sh,idx](){
+  checkEncoderOp(cmd,nmb_encoder_set_sampler(slot?*slot:nullptr,stage,sh,idx),"setSamplerState");
+ }));
 }
 - (void)sampler:(id<MTLSamplerState>)sampler lodMin:(float)lodMin max:(float)lodMax index:(NSUInteger)index stage:(uint32_t)stage {
- if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
+ if(__builtin_expect(sampler && !nbIsSampler((id)sampler),0)){[_commandBuffer refuse:@"foreign sampler"];return;}
  NBSampler *clamped=sampler?[(NBSampler *)sampler withLodMin:lodMin max:lodMax]:nil;
  if(sampler && !clamped){[_commandBuffer refuse:@"sampler with LOD clamps refused"];return;}
  [self sampler:(id<MTLSamplerState>)clamped index:index stage:stage];
 }
 - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
- if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
- if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
- if(!gEncodeThread || onEncodeQueue()){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(dumpMaybe(cmd),0))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+ const uint32_t idx=(uint32_t)index;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_encoder_set_bytes(_slot?*_slot:nullptr,stage,bytes,length,idx),"setBytes");return;}
  const uint8_t *copy=currentEncodeBatch()->copyBytes(bytes,length);
- ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy,length,(uint32_t)index) what:"setBytes"]);
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,stage,copy,length,idx](){
+  checkEncoderOp(cmd,nmb_encoder_set_bytes(slot?*slot:nullptr,stage,copy,length,idx),"setBytes");
+ }));
 }
 - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
- if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
- ENCODE(NmbFence *handle=[(NBFence *)fence handle];
-        [self check:update?nmb_encoder_update_fence(self->_handle,handle,stages):nmb_encoder_wait_fence(self->_handle,handle,stages)
-               what:update?"updateFence":"waitForFence"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(!nbIsFence((id)fence),0)){[cmd refuse:@"foreign fence"];return;}
+ [cmd own:fence];
+ NmbFence *fh=((NBFence *)fence)->_handle;
+ if(!gEncodeThread || onEncodeQueue()) {
+  checkEncoderOp(cmd,update?nmb_encoder_update_fence(_slot?*_slot:nullptr,fh,stages):nmb_encoder_wait_fence(_slot?*_slot:nullptr,fh,stages),
+                 update?"updateFence":"waitForFence");
+  return;
+ }
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,fh,stages,update](){
+  checkEncoderOp(cmd,update?nmb_encoder_update_fence(slot?*slot:nullptr,fh,stages):nmb_encoder_wait_fence(slot?*slot:nullptr,fh,stages),
+                 update?"updateFence":"waitForFence");
+ }));
 }
 - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
- id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
- if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
- if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
- ENCODE([self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
+ if(__builtin_expect(dumpMaybe(cmd),0)) {
+  id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
+  if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
+ }
+ const uint32_t idx=(uint32_t)index;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_encoder_set_buffer_offset(_slot?*_slot:nullptr,stage,offset,idx),"setBufferOffset");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,stage,offset,idx](){
+  checkEncoderOp(cmd,nmb_encoder_set_buffer_offset(slot?*slot:nullptr,stage,offset,idx),"setBufferOffset");
+ }));
 }
 @end
 
@@ -3071,11 +3296,17 @@ static uint64_t encodeCommandOf(id object) {
 @property(nonatomic) MTLDispatchType dispatch;
 @end
 @implementation NBComputeEncoder
-- (MTLDispatchType)dispatchType {return self.dispatch;}
+- (MTLDispatchType)dispatchType {return _dispatch;}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
- if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
- [self.commandBuffer own:state];
- ENCODE([self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(!nbIsComputePipeline((id)state),0)){[cmd refuse:@"foreign compute pipeline"];return;}
+ [cmd own:state];
+ NmbComputePipeline *ph=((NBComputePipeline *)state)->_handle;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_compute_set_pipeline(_slot?*_slot:nullptr,ph),"setComputePipelineState");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,ph](){
+  checkEncoderOp(cmd,nmb_compute_set_pipeline(slot?*slot:nullptr,ph),"setComputePipelineState");
+ }));
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
 - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
@@ -3096,23 +3327,48 @@ static uint64_t encodeCommandOf(id object) {
  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
- ENCODE([self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:"setThreadgroupMemoryLength"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ const uint32_t len=(uint32_t)n,idx=(uint32_t)i;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_compute_set_threadgroup_memory(_slot?*_slot:nullptr,len,idx),"setThreadgroupMemoryLength");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,len,idx](){
+  checkEncoderOp(cmd,nmb_compute_set_threadgroup_memory(slot?*slot:nullptr,len,idx),"setThreadgroupMemoryLength");
+ }));
 }
 - (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {
- gDispatches++;self.commandBuffer->encodedWork.dispatches++;
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ gDispatches++;cmd->encodedWork.dispatches++;
  const std::array<uint64_t,3> s={size.width,size.height,size.depth},g={group.width,group.height,group.depth};
- ENCODE([self check:nmb_compute_dispatch(self.handle,s.data(),g.data(),threads) what:"dispatch"]);
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_compute_dispatch(_slot?*_slot:nullptr,s.data(),g.data(),threads),"dispatch");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,s,g,threads](){
+  checkEncoderOp(cmd,nmb_compute_dispatch(slot?*slot:nullptr,s.data(),g.data(),threads),"dispatch");
+ }));
 }
 - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
 - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)group {
- if(![(id)buffer isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign indirect buffer"];return;}
- [self.commandBuffer own:buffer];
- gDispatches++;self.commandBuffer->encodedWork.dispatches++;
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(!nbIsBuffer((id)buffer),0)){[cmd refuse:@"foreign indirect buffer"];return;}
+ [cmd own:buffer];
+ gDispatches++;cmd->encodedWork.dispatches++;
+ NmbBuffer *bh=((NBBuffer *)buffer)->_handle;
  const std::array<uint64_t,3> g={group.width,group.height,group.depth};
- ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_compute_dispatch_indirect(_slot?*_slot:nullptr,bh,offset,g.data()),"indirect dispatch");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,bh,offset,g](){
+  checkEncoderOp(cmd,nmb_compute_dispatch_indirect(slot?*slot:nullptr,bh,offset,g.data()),"indirect dispatch");
+ }));
 }
 @end
+
+struct NBSkipDraws {unsigned pass,first,last;};
+static const NBSkipDraws gSkipDraws=[]{
+ NBSkipDraws s={};const char *v=getenv("NATIVE_METAL_SKIP_DRAWS");
+ if(v && sscanf(v,"%u:%u:%u",&s.pass,&s.first,&s.last)!=3)s.pass=0;
+ return s;
+}();
+static const bool gSkipDrawsEnabled=gSkipDraws.pass!=0;
 
 @interface NBRenderEncoder : NBEncoder {
  @public
@@ -3120,6 +3376,8 @@ static uint64_t encodeCommandOf(id object) {
  // draws ran under (empty until a draw), for the SA row.
  uint32_t _targetW,_targetH,_scissor[4],_drawn[4];
  uint32_t _tileW,_tileH;   // the pass's tile size (tileWidth, tileHeight)
+ uint64_t _passKey;
+ uint64_t _cullMode,_winding,_fillMode;
 }
 @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
 @end
@@ -3141,7 +3399,7 @@ static uint64_t encodeCommandOf(id object) {
  memcpy(_scissor,box,sizeof _scissor);
 }
 - (void)endEncoding {
- if(_targetW) {
+ if(__builtin_expect(_targetW!=0,0)) {
   const uint64_t target=(uint64_t)_targetW*_targetH;
   const uint64_t drawn=_drawn[2]>_drawn[0] && _drawn[3]>_drawn[1]?(uint64_t)(_drawn[2]-_drawn[0])*(_drawn[3]-_drawn[1]):0;
   gBigPassesEnded++;gBigPassTargetPixels+=target;gBigPassScissorPixels+=drawn;
@@ -3149,15 +3407,22 @@ static uint64_t encodeCommandOf(id object) {
   _targetW=0;
  }
  [super endEncoding];
- if(dumpAtPassEnd() && dumpMaybe(self.commandBuffer))dumpPassSnapshot(self.commandBuffer,self.dumpEntries);
+ if(__builtin_expect(gDumpEnabled,0) && dumpAtPassEnd() && dumpMaybe(_commandBuffer))dumpPassSnapshot(_commandBuffer,_dumpEntries);
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
- if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
- if(dumpRange().first)self.dumpPipeline=state;
- noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
- if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
- [self.commandBuffer own:state];
- ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(!nbIsRenderPipeline((id)state),0)){[cmd refuse:@"foreign render pipeline"];return;}
+ NBRenderPipeline *__unsafe_unretained rp=(NBRenderPipeline *)state;
+ if(__builtin_expect(gDumpEnabled,0))_dumpPipeline=state;
+ if(__builtin_expect(diagOn(),0))noteFormats(_passKey|((uint64_t)rp->_stateFormat<<32));
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
+ [cmd own:state];
+ NmbRenderPipeline *ph=rp->_handle;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_pipeline(_slot?*_slot:nullptr,ph),"setRenderPipelineState");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,ph](){
+  checkEncoderOp(cmd,nmb_render_set_pipeline(slot?*slot:nullptr,ph),"setRenderPipelineState");
+ }));
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
@@ -3193,59 +3458,124 @@ static uint64_t encodeCommandOf(id object) {
  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:2];
 }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
- if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
- if(dumpRange().first)self.dumpDepth=state;
- if(gDrawStats)[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
- ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(state && !nbIsDepthStencil((id)state),0)){[cmd refuse:@"foreign depth/stencil state"];return;}
+ if(__builtin_expect(gDumpEnabled,0))_dumpDepth=state;
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
+ if(state)[cmd own:state];
+ NmbDepthStencil *dh=state?((NBDepthStencil *)state)->_handle:nullptr;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_depth_stencil(_slot?*_slot:nullptr,dh),"setDepthStencilState");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,dh](){
+  checkEncoderOp(cmd,nmb_render_set_depth_stencil(slot?*slot:nullptr,dh),"setDepthStencilState");
+ }));
 }
 - (void)setViewport:(MTLViewport)v {
- const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
- if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
-                                                 v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
- if(gDrawStats)[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
- ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+ if(__builtin_expect(dumpMaybe(cmd),0) && dumpShown(_dumpDraws+1))
+  dumpLine(cmd,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",cmd->_dumpPasses,
+                v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values,sizeof values)];
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_viewport(_slot?*_slot:nullptr,values),"setViewport");return;}
+ const double *copied=(const double *)currentEncodeBatch()->copyBytes(values,sizeof values);
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,copied](){
+  checkEncoderOp(cmd,nmb_render_set_viewport(slot?*slot:nullptr,copied),"setViewport");
+ }));
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
- if(!v || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
- std::vector<double> values;values.reserve(count*6);
- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{v[i].originX,v[i].originY,v[i].width,v[i].height,v[i].znear,v[i].zfar});
- ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(!v || !count || count>16,0)){[cmd refuse:@"invalid viewport array"];return;}
+ double values[16*6];
+ for(NSUInteger i=0;i<count;i++) {
+  double *dst=values+i*6;
+  dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
+ }
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_viewports(_slot?*_slot:nullptr,values,count),"setViewports");return;}
+ const double *copied=(const double *)currentEncodeBatch()->copyBytes(values,count*6*sizeof(double));
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,copied,count](){
+  checkEncoderOp(cmd,nmb_render_set_viewports(slot?*slot:nullptr,copied,count),"setViewports");
+ }));
 }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
- if(!r || !count || count>16){[self.commandBuffer refuse:@"invalid scissor array"];return;}
- [self noteScissor:r count:count];
- std::vector<uint64_t> values;values.reserve(count*4);
- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{r[i].x,r[i].y,r[i].width,r[i].height});
- ENCODE([self check:nmb_render_set_scissors(self.handle,values.data(),count) what:"setScissorRects"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(!r || !count || count>16,0)){[cmd refuse:@"invalid scissor array"];return;}
+ if(__builtin_expect(_targetW!=0,0))[self noteScissor:r count:count];
+ uint64_t values[16*4];
+ for(NSUInteger i=0;i<count;i++) {
+  uint64_t *dst=values+i*4;
+  dst[0]=r[i].x;dst[1]=r[i].y;dst[2]=r[i].width;dst[3]=r[i].height;
+ }
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_scissors(_slot?*_slot:nullptr,values,count),"setScissorRects");return;}
+ const uint64_t *copied=(const uint64_t *)currentEncodeBatch()->copyBytes(values,count*4*sizeof(uint64_t));
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,copied,count](){
+  checkEncoderOp(cmd,nmb_render_set_scissors(slot?*slot:nullptr,copied,count),"setScissorRects");
+ }));
 }
 - (void)setScissorRect:(MTLScissorRect)r {
- const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
- [self noteScissor:&r count:1];
- if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
-                                                 (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
- if(gDrawStats)[self noteState:kDSViewport key:1 object:nullptr value:hashBytes(values.data(),sizeof values)];
- ENCODE([self check:nmb_render_set_scissor(self.handle,values.data()) what:"setScissorRect"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ const uint64_t values[4]={r.x,r.y,r.width,r.height};
+ if(__builtin_expect(_targetW!=0,0))[self noteScissor:&r count:1];
+ if(__builtin_expect(dumpMaybe(cmd),0) && dumpShown(_dumpDraws+1))
+  dumpLine(cmd,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",cmd->_dumpPasses,
+                (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSViewport key:1 object:nullptr value:hashBytes(values,sizeof values)];
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_scissor(_slot?*_slot:nullptr,values),"setScissorRect");return;}
+ const uint64_t *copied=(const uint64_t *)currentEncodeBatch()->copyBytes(values,sizeof values);
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,copied](){
+  checkEncoderOp(cmd,nmb_render_set_scissor(slot?*slot:nullptr,copied),"setScissorRect");
+ }));
 }
 // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
 - (void)raster {
- NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
- if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
-                                                 cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue]);
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ const uint64_t cull=_cullMode,winding=_winding,fill=_fillMode;
+ if(__builtin_expect(dumpMaybe(cmd),0) && dumpShown(_dumpDraws+1))
+  dumpLine(cmd,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",cmd->_dumpPasses,
+                (unsigned long long)cull,(unsigned long long)winding,(unsigned long long)fill]);
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_raster(_slot?*_slot:nullptr,cull,winding,fill),"raster state");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,cull,winding,fill](){
+  checkEncoderOp(cmd,nmb_render_set_raster(slot?*slot:nullptr,cull,winding,fill),"raster state");
+ }));
 }
-- (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+- (void)setCullMode:(MTLCullMode)m {_cullMode=m;[self raster];}
+- (void)setFrontFacingWinding:(MTLWinding)w {_winding=w;[self raster];}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)f {_fillMode=f;[self raster];}
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_depth_bias(_slot?*_slot:nullptr,bias,slope,clamp),"setDepthBias");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,bias,slope,clamp](){
+  checkEncoderOp(cmd,nmb_render_set_depth_bias(slot?*slot:nullptr,bias,slope,clamp),"setDepthBias");
+ }));
 }
-- (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
+- (void)setLineWidth:(float)width {
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_line_width(_slot?*_slot:nullptr,width),"setLineWidth");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,width](){
+  checkEncoderOp(cmd,nmb_render_set_line_width(slot?*slot:nullptr,width),"setLineWidth");
+ }));
+}
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
  static std::atomic<bool> told{false};
- if(mode!=MTLDepthClipModeClip && !told.exchange(true))NBLOG(@"native-metal: depth clamp requested; drawn with depth clipping");
+ if(__builtin_expect(mode!=MTLDepthClipModeClip,0) && !told.exchange(true))
+  NBLOG(@"native-metal: depth clamp requested; drawn with depth clipping");
 }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
- ENCODE([self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_visibility_mode(_slot?*_slot:nullptr,mode,offset),"setVisibilityResultMode");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,mode,offset](){
+  checkEncoderOp(cmd,nmb_render_set_visibility_mode(slot?*slot:nullptr,mode,offset),"setVisibilityResultMode");
+ }));
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
  [self texture:t index:ti stage:2];[self sampler:s index:si stage:2];
@@ -3272,42 +3602,81 @@ static uint64_t encodeCommandOf(id object) {
  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] index:r.location+k stage:3];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
- ENCODE([self check:nmb_render_set_threadgroup_memory_length(self.handle,length,offset,(uint32_t)index) what:"setThreadgroupMemoryLength"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ const uint32_t idx=(uint32_t)index;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_threadgroup_memory_length(_slot?*_slot:nullptr,length,offset,idx),"setThreadgroupMemoryLength");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,length,offset,idx](){
+  checkEncoderOp(cmd,nmb_render_set_threadgroup_memory_length(slot?*slot:nullptr,length,offset,idx),"setThreadgroupMemoryLength");
+ }));
 }
 - (void)dispatchThreadsPerTile:(MTLSize)size {
- const uint64_t threads[3]={size.width,size.height,size.depth};gTileDispatches++;
- ENCODE([self check:nmb_render_dispatch_threads_per_tile(self.handle,threads) what:"dispatchThreadsPerTile"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ const std::array<uint64_t,3> threads={size.width,size.height,size.depth};gTileDispatches++;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_dispatch_threads_per_tile(_slot?*_slot:nullptr,threads.data()),"dispatchThreadsPerTile");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,threads](){
+  checkEncoderOp(cmd,nmb_render_dispatch_threads_per_tile(slot?*slot:nullptr,threads.data()),"dispatchThreadsPerTile");
+ }));
 }
 - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {
- const uint64_t threads[3]={size.width,size.height,size.depth};
- const uint64_t words[6]={region.origin.x,region.origin.y,region.origin.z,region.size.width,region.size.height,region.size.depth};gTileDispatches++;
- ENCODE([self check:nmb_render_dispatch_threads_per_tile_in_region(self.handle,threads,words) what:"dispatchThreadsPerTile"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ const std::array<uint64_t,3> threads={size.width,size.height,size.depth};
+ const std::array<uint64_t,6> words={region.origin.x,region.origin.y,region.origin.z,region.size.width,region.size.height,region.size.depth};gTileDispatches++;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_dispatch_threads_per_tile_in_region(_slot?*_slot:nullptr,threads.data(),words.data()),"dispatchThreadsPerTile");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,threads,words](){
+  checkEncoderOp(cmd,nmb_render_dispatch_threads_per_tile_in_region(slot?*slot:nullptr,threads.data(),words.data()),"dispatchThreadsPerTile");
+ }));
 }
-- (void)setStencilReferenceValue:(uint32_t)v {if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);}
+- (void)setStencilReferenceValue:(uint32_t)v {
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_stencil_reference(_slot?*_slot:nullptr,v,v),"setStencilReferenceValue");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,v](){
+  checkEncoderOp(cmd,nmb_render_set_stencil_reference(slot?*slot:nullptr,v,v),"setStencilReferenceValue");
+ }));
+}
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_stencil_reference(_slot?*_slot:nullptr,f,b),"setStencilReferenceValues");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,f,b](){
+  checkEncoderOp(cmd,nmb_render_set_stencil_reference(slot?*slot:nullptr,f,b),"setStencilReferenceValues");
+ }));
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
- const std::array<float,4> c={r,g,b,a};if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ const std::array<float,4> c={r,g,b,a};
+ if(__builtin_expect(gDrawStats,0))[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_blend_color(_slot?*_slot:nullptr,c.data()),"setBlendColor");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,c](){
+  checkEncoderOp(cmd,nmb_render_set_blend_color(slot?*slot:nullptr,c.data()),"setBlendColor");
+ }));
 }
 // NATIVE_METAL_SKIP_DRAWS=PASS:FIRST:LAST: every command buffer's render pass PASS (counted from 1) leaves out its draws FIRST..LAST
 // (counted from 1), to find which draws make what a frame shows.
 - (BOOL)skipDraw {
- struct Skip {unsigned pass,first,last;};
- static const Skip skip=[]{
-  Skip s={};const char *v=getenv("NATIVE_METAL_SKIP_DRAWS");
-  if(v && sscanf(v,"%u:%u:%u",&s.pass,&s.first,&s.last)!=3)s.pass=0;
-  return s;
- }();
- const uint32_t index=++self.drawIndex;
- return skip.pass && self.commandBuffer.dumpPasses==skip.pass && index>=skip.first && index<=skip.last;
+ const uint32_t index=++_drawIndex;
+ return gSkipDraws.pass && _commandBuffer->_dumpPasses==gSkipDraws.pass && index>=gSkipDraws.first && index<=gSkipDraws.last;
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
- if([self skipDraw])return;
- gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];[self noteDrawArea];
- if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
-                 (unsigned long)i,(unsigned long)b]];
- ENCODE([self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"]);
+ if(__builtin_expect(gSkipDrawsEnabled,0) && [self skipDraw])return;
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ gDraws++;cmd->encodedWork.draws++;
+ if(__builtin_expect(gDrawStats,0))[self noteDraw];
+ if(__builtin_expect(_targetW!=0,0))[self noteDrawArea];
+ if(__builtin_expect(dumpMaybe(cmd),0))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
+                  (unsigned long)i,(unsigned long)b]];
+ const uint32_t vs=(uint32_t)s,vc=(uint32_t)n,ic=(uint32_t)i,bi=(uint32_t)b;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_draw(_slot?*_slot:nullptr,t,vs,vc,ic,bi),"drawPrimitives");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,t,vs,vc,ic,bi](){
+  checkEncoderOp(cmd,nmb_render_draw(slot?*slot:nullptr,t,vs,vc,ic,bi),"drawPrimitives");
+ }));
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
  [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
@@ -3317,21 +3686,33 @@ static uint64_t encodeCommandOf(id object) {
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
- if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
- [self.commandBuffer own:b];
- if([self skipDraw])return;
- gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];[self noteDrawArea];
- if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1)) {
-  const uint8_t *indices=(const uint8_t *)b.contents;const unsigned size=k==MTLIndexTypeUInt16?2:4;
-  NSMutableString *first=[NSMutableString string];
-  for(NSUInteger j=0;indices && j<4 && o+(j+1)*size<=b.length;j++) {
-   uint32_t index=0;memcpy(&index,indices+o+j*size,size);[first appendFormat:@" %u",index];
-  }
-  [self dumpDraw:[NSString stringWithFormat:@"indexed prim %lu count %lu type %lu offset %lu of %lu (first%@) instances %lu baseVertex %ld base %lu",
-                  (unsigned long)t,(unsigned long)n,(unsigned long)k,(unsigned long)o,(unsigned long)b.length,first.length?first:@" unseen",
-                  (unsigned long)i,(long)v,(unsigned long)bi]];
- } else [self dumpDraw:@"indexed"];
- ENCODE([self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(__builtin_expect(!nbIsBuffer((id)b),0)){[cmd refuse:@"foreign index buffer"];return;}
+ [cmd own:b];
+ if(__builtin_expect(gSkipDrawsEnabled,0) && [self skipDraw])return;
+ gDraws++;cmd->encodedWork.draws++;
+ if(__builtin_expect(gDrawStats,0))[self noteDraw];
+ if(__builtin_expect(_targetW!=0,0))[self noteDrawArea];
+ if(__builtin_expect(dumpMaybe(cmd),0)) {
+  if(dumpShown(_dumpDraws+1)) {
+   const uint8_t *indices=(const uint8_t *)b.contents;const unsigned size=k==MTLIndexTypeUInt16?2:4;
+   NSMutableString *first=[NSMutableString string];
+   for(NSUInteger j=0;indices && j<4 && o+(j+1)*size<=b.length;j++) {
+    uint32_t index=0;memcpy(&index,indices+o+j*size,size);[first appendFormat:@" %u",index];
+   }
+   [self dumpDraw:[NSString stringWithFormat:@"indexed prim %lu count %lu type %lu offset %lu of %lu (first%@) instances %lu baseVertex %ld base %lu",
+                   (unsigned long)t,(unsigned long)n,(unsigned long)k,(unsigned long)o,(unsigned long)b.length,first.length?first:@" unseen",
+                   (unsigned long)i,(long)v,(unsigned long)bi]];
+  } else [self dumpDraw:@"indexed"];
+ }
+ NmbBuffer *bh=((NBBuffer *)b)->_handle;
+ const uint32_t ic=(uint32_t)n,inst=(uint32_t)i,baseInst=(uint32_t)bi;
+ const int32_t baseVert=(int32_t)v;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_draw_indexed(_slot?*_slot:nullptr,t,ic,k,bh,o,inst,baseVert,baseInst),"drawIndexedPrimitives");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,t,ic,k,bh,o,inst,baseVert,baseInst](){
+  checkEncoderOp(cmd,nmb_render_draw_indexed(slot?*slot:nullptr,t,ic,k,bh,o,inst,baseVert,baseInst),"drawIndexedPrimitives");
+ }));
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
                 instanceCount:(NSUInteger)i {
@@ -3344,25 +3725,44 @@ static uint64_t encodeCommandOf(id object) {
 // A buffer a patch draw reads, kept alive with the command buffer; NO (refused) for one this frontend did not make.
 - (BOOL)own:(id<MTLBuffer>)b what:(NSString *)what {
  if(!b)return YES;
- if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:[@"foreign " stringByAppendingString:what]];return NO;}
- [self.commandBuffer own:b];return YES;
+ if(__builtin_expect(!nbIsBuffer((id)b),0)){[_commandBuffer refuse:[@"foreign " stringByAppendingString:what]];return NO;}
+ [_commandBuffer own:b];return YES;
 }
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o instanceStride:(NSUInteger)stride {
  if(![self own:b what:@"tessellation factor buffer"])return;
- ENCODE([self check:nmb_render_set_tessellation_factor_buffer(self.handle,b?[(NBBuffer *)b handle]:nullptr,o,stride) what:"setTessellationFactorBuffer"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ NmbBuffer *bh=b?((NBBuffer *)b)->_handle:nullptr;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_tessellation_factor_buffer(_slot?*_slot:nullptr,bh,o,stride),"setTessellationFactorBuffer");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,bh,o,stride](){
+  checkEncoderOp(cmd,nmb_render_set_tessellation_factor_buffer(slot?*slot:nullptr,bh,o,stride),"setTessellationFactorBuffer");
+ }));
 }
 - (void)setTessellationFactorScale:(float)scale {
- ENCODE([self check:nmb_render_set_tessellation_factor_scale(self.handle,scale) what:"setTessellationFactorScale"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_set_tessellation_factor_scale(_slot?*_slot:nullptr,scale),"setTessellationFactorScale");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,scale](){
+  checkEncoderOp(cmd,nmb_render_set_tessellation_factor_scale(slot?*slot:nullptr,scale),"setTessellationFactorScale");
+ }));
 }
 - (void)patches:(NSUInteger)points start:(NSUInteger)start count:(NSUInteger)count patchIndex:(id<MTLBuffer>)pi offset:(NSUInteger)po
           points:(id<MTLBuffer>)ci offset:(NSUInteger)co instances:(NSUInteger)instances base:(NSUInteger)base indirect:(id<MTLBuffer>)ib offset:(NSUInteger)io {
  if(![self own:pi what:@"patch index buffer"] || ![self own:ci what:@"control point index buffer"] || ![self own:ib what:@"indirect buffer"])return;
- if([self skipDraw])return;
- gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];[self noteDrawArea];
- if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"patches %lu start %lu count %lu instances %lu base %lu%@",(unsigned long)points,(unsigned long)start,
+ if(__builtin_expect(gSkipDrawsEnabled,0) && [self skipDraw])return;
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ gDraws++;cmd->encodedWork.draws++;
+ if(__builtin_expect(gDrawStats,0))[self noteDraw];
+ if(__builtin_expect(_targetW!=0,0))[self noteDrawArea];
+ if(__builtin_expect(dumpMaybe(cmd),0))[self dumpDraw:[NSString stringWithFormat:@"patches %lu start %lu count %lu instances %lu base %lu%@",(unsigned long)points,(unsigned long)start,
                  (unsigned long)count,(unsigned long)instances,(unsigned long)base,ib?@" indirect":@""]];
- ENCODE([self check:nmb_render_draw_patches(self.handle,(uint32_t)points,(uint32_t)start,(uint32_t)count,pi?[(NBBuffer *)pi handle]:nullptr,po,
-     ci?[(NBBuffer *)ci handle]:nullptr,co,(uint32_t)instances,(uint32_t)base,ib?[(NBBuffer *)ib handle]:nullptr,io) what:"drawPatches"]);
+ NmbBuffer *pih=pi?((NBBuffer *)pi)->_handle:nullptr,*cih=ci?((NBBuffer *)ci)->_handle:nullptr,*ibh=ib?((NBBuffer *)ib)->_handle:nullptr;
+ const uint32_t pts=(uint32_t)points,st=(uint32_t)start,cnt=(uint32_t)count,inst=(uint32_t)instances,bs=(uint32_t)base;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_render_draw_patches(_slot?*_slot:nullptr,pts,st,cnt,pih,po,cih,co,inst,bs,ibh,io),"drawPatches");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,pts,st,cnt,pih,po,cih,co,inst,bs,ibh,io](){
+  checkEncoderOp(cmd,nmb_render_draw_patches(slot?*slot:nullptr,pts,st,cnt,pih,po,cih,co,inst,bs,ibh,io),"drawPatches");
+ }));
 }
 - (void)drawPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po
       instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
@@ -3370,19 +3770,19 @@ static uint64_t encodeCommandOf(id object) {
 }
 - (void)drawPatches:(NSUInteger)n patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po indirectBuffer:(id<MTLBuffer>)ib
  indirectBufferOffset:(NSUInteger)io {
- if(!ib){[self.commandBuffer refuse:@"nil indirect buffer"];return;}
+ if(!ib){[_commandBuffer refuse:@"nil indirect buffer"];return;}
  [self patches:n start:0 count:0 patchIndex:pi offset:po points:nil offset:0 instances:0 base:0 indirect:ib offset:io];
 }
 - (void)drawIndexedPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id<MTLBuffer>)pi
     patchIndexBufferOffset:(NSUInteger)po controlPointIndexBuffer:(id<MTLBuffer>)ci controlPointIndexBufferOffset:(NSUInteger)co
              instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
- if(!ci){[self.commandBuffer refuse:@"nil control point index buffer"];return;}
+ if(!ci){[_commandBuffer refuse:@"nil control point index buffer"];return;}
  [self patches:n start:s count:c patchIndex:pi offset:po points:ci offset:co instances:i base:b indirect:nil offset:0];
 }
 - (void)drawIndexedPatches:(NSUInteger)n patchIndexBuffer:(id<MTLBuffer>)pi patchIndexBufferOffset:(NSUInteger)po
    controlPointIndexBuffer:(id<MTLBuffer>)ci controlPointIndexBufferOffset:(NSUInteger)co indirectBuffer:(id<MTLBuffer>)ib
       indirectBufferOffset:(NSUInteger)io {
- if(!ci || !ib){[self.commandBuffer refuse:@"nil control point index or indirect buffer"];return;}
+ if(!ci || !ib){[_commandBuffer refuse:@"nil control point index or indirect buffer"];return;}
  [self patches:n start:0 count:0 patchIndex:pi offset:po points:ci offset:co instances:0 base:0 indirect:ib offset:io];
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
@@ -3396,46 +3796,66 @@ static uint64_t encodeCommandOf(id object) {
 // command buffer like any invalid argument, not abort the host process.
 #define NB_OBJECTS(...) ((__unsafe_unretained id[]){__VA_ARGS__})
 - (bool)buffers:(__unsafe_unretained id *)objects count:(size_t)count {
- for(size_t i=0;i<count;i++)if(![objects[i] isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"missing or foreign blit buffer"];return false;}
- for(size_t i=0;i<count;i++)[self.commandBuffer own:objects[i]];
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ for(size_t i=0;i<count;i++)if(__builtin_expect(!nbIsBuffer(objects[i]),0)){[cmd refuse:@"missing or foreign blit buffer"];return false;}
+ for(size_t i=0;i<count;i++)[cmd own:objects[i]];
  return true;
 }
 - (bool)textures:(__unsafe_unretained id *)objects count:(size_t)count writable:(bool)writable {
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
  for(size_t i=0;i<count;i++) {
   id o=objects[i];
-  if(![o isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"missing or foreign blit texture"];return false;}
-  [self.commandBuffer own:o];
-  NBTexture *tex=(NBTexture *)o;
-  if(tex.surface) {
-   [self.commandBuffer.surfaces addObject:o];
+  if(__builtin_expect(!nbIsTexture(o),0)){[cmd refuse:@"missing or foreign blit texture"];return false;}
+  [cmd own:o];
+  NBTexture *__unsafe_unretained tex=(NBTexture *)o;
+  if(tex->_surface) {
+   recordCommandSurface(cmd,tex);
    if(const void *addr=textureHostImportAddress(tex))
-    [self.commandBuffer noteHostAddress:addr mode:writable?3u:1u];
+    [cmd noteHostAddress:addr mode:writable?3u:1u];
   }
  }
  return true;
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
  if(![self buffers:NB_OBJECTS(s,d) count:2])return;
- ENCODE([self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ NmbBuffer *sh=((NBBuffer *)s)->_handle,*dh=((NBBuffer *)d)->_handle;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_blit_copy_buffer(_slot?*_slot:nullptr,sh,so,dh,dO,n),"copyFromBuffer:toBuffer:");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,sh,so,dh,dO,n](){
+  checkEncoderOp(cmd,nmb_blit_copy_buffer(slot?*slot:nullptr,sh,so,dh,dO,n),"copyFromBuffer:toBuffer:");
+ }));
 }
 - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
  if(![self buffers:NB_OBJECTS(b) count:1])return;
- ENCODE([self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ NmbBuffer *bh=((NBBuffer *)b)->_handle;
+ const NSUInteger start=r.location,end=r.location+r.length;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_blit_fill_buffer(_slot?*_slot:nullptr,bh,start,end,v),"fillBuffer");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,bh,start,end,v](){
+  checkEncoderOp(cmd,nmb_blit_fill_buffer(slot?*slot:nullptr,bh,start,end,v),"fillBuffer");
+ }));
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
  if(![self textures:NB_OBJECTS(s) count:1 writable:false] || ![self textures:NB_OBJECTS(d) count:1 writable:true])return;
- [self.commandBuffer noteSurfaceWrite:(NBTexture *)d];
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ if(((NBTexture *)d)->_surface)cmd->_nativePresentation=YES;
+ NmbTexture *sh=((NBTexture *)s)->_handle,*dh=((NBTexture *)d)->_handle;
  const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};
- ENCODE([self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a.data(),size.data(),[(NBTexture *)d handle],ds,dl,b.data())
-                what:"copyFromTexture:toTexture:"]);
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_blit_copy_texture(_slot?*_slot:nullptr,sh,ss,sl,a.data(),size.data(),dh,ds,dl,b.data()),"copyFromTexture:toTexture:");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,sh,ss,sl,a,size,dh,ds,dl,b](){
+  checkEncoderOp(cmd,nmb_blit_copy_texture(slot?*slot:nullptr,sh,ss,sl,a.data(),size.data(),dh,ds,dl,b.data()),"copyFromTexture:toTexture:");
+ }));
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)d
  destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)ns levelCount:(NSUInteger)nl {
  if(![self textures:NB_OBJECTS(s) count:1 writable:false] || ![self textures:NB_OBJECTS(d) count:1 writable:true])return;
  auto slices=[](id<MTLTexture> t)->NSUInteger {return t.arrayLength*((t.textureType==MTLTextureTypeCube || t.textureType==MTLTextureTypeCubeArray)?6:1);};
  if(sl>s.mipmapLevelCount || nl>s.mipmapLevelCount-sl || dl>d.mipmapLevelCount || nl>d.mipmapLevelCount-dl ||
-    ss>slices(s) || ns>slices(s)-ss || ds>slices(d) || ns>slices(d)-ds) {[self.commandBuffer refuse:@"texture copy range out of bounds"];return;}
+    ss>slices(s) || ns>slices(s)-ss || ds>slices(d) || ns>slices(d)-ds) {[_commandBuffer refuse:@"texture copy range out of bounds"];return;}
  for(NSUInteger slice=0;slice<ns;slice++)for(NSUInteger level=0;level<nl;level++) {
   const NSUInteger mip=sl+level;
   MTLSize size=MTLSizeMake(MAX(s.width>>mip,(NSUInteger)1),MAX(s.height>>mip,(NSUInteger)1),MAX(s.depth>>mip,(NSUInteger)1));
@@ -3456,46 +3876,68 @@ static uint64_t encodeCommandOf(id object) {
             sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
      destinationOrigin:(MTLOrigin)dO {
  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1 writable:true])return;
- if(gLogTextures && textureLogTurn()) {
-  const NmbTextureDescriptor t=[(NBTexture *)d descriptor];
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ NBTexture *__unsafe_unretained dt=(NBTexture *)d;
+ NBBuffer *__unsafe_unretained sb=(NBBuffer *)s;
+ if(__builtin_expect(gLogTextures,0) && textureLogTurn()) {
+  const NmbTextureDescriptor t=dt->_descriptor;
   GLOG(@"native-metal: texture-log %llu bufferToTexture size %lux%lu origin %lu,%lu level %lu slice %lu | rows %lu image %lu offset %lu "
         @"buffer %lu%s | texture %llux%llu fmt %llu options %llx",(unsigned long long)gTexturesLogged.load(),(unsigned long)z.width,
         (unsigned long)z.height,(unsigned long)dO.x,(unsigned long)dO.y,(unsigned long)level,(unsigned long)slice,(unsigned long)row,
-        (unsigned long)image,(unsigned long)o,(unsigned long)[s length],[(NBBuffer *)s wrapped]?" no-copy":"",
+        (unsigned long)image,(unsigned long)o,(unsigned long)[s length],sb->_wrapped?" no-copy":"",
         (unsigned long long)t.width,(unsigned long long)t.height,(unsigned long long)t.format,(unsigned long long)t.options);
  }
- if([(NBTexture *)d pvrtc]) {   // PVRTC blocks: decoded from the buffer's contents now, as the copy is encoded
+ if(__builtin_expect(dt->_pvrtc!=0,0)) {   // PVRTC blocks: decoded from the buffer's contents now, as the copy is encoded
   const uint8_t *contents=(const uint8_t *)[s contents];
-  if(!contents){[self.commandBuffer refuse:@"a PVRTC copy from a buffer with no CPU contents"];return;}
-  const uint32_t f=[(NBTexture *)d pvrtc];const bool twoBit=f==160 || f==161 || f==164 || f==165;
+  if(!contents){[cmd refuse:@"a PVRTC copy from a buffer with no CPU contents"];return;}
+  const uint32_t f=dt->_pvrtc;const bool twoBit=f==160 || f==161 || f==164 || f==165;
   const size_t want=pvrtcLevelBytes((uint32_t)z.width,(uint32_t)z.height,twoBit),have=[s length]>o?[s length]-o:0;
-  [(NBTexture *)d replacePvrtcRegion:MTLRegionMake2D(dO.x,dO.y,z.width,z.height) mipmapLevel:level slice:slice withBytes:contents+o length:std::min(want,have)];
+  [dt replacePvrtcRegion:MTLRegionMake2D(dO.x,dO.y,z.width,z.height) mipmapLevel:level slice:slice withBytes:contents+o length:std::min(want,have)];
   return;
  }
  const std::array<uint64_t,3> size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};
- [self.commandBuffer noteSurfaceWrite:(NBTexture *)d];
- ENCODE([self check:nmb_blit_buffer_to_texture(self.handle,[(NBBuffer *)s handle],o,row,image,size.data(),[(NBTexture *)d handle],slice,level,b.data())
-                what:"copyFromBuffer:toTexture:"]);
+ if(dt->_surface)cmd->_nativePresentation=YES;
+ NmbBuffer *sh=sb->_handle;NmbTexture *dh=dt->_handle;
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_blit_buffer_to_texture(_slot?*_slot:nullptr,sh,o,row,image,size.data(),dh,slice,level,b.data()),"copyFromBuffer:toTexture:");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,sh,o,row,image,size,dh,slice,level,b](){
+  checkEncoderOp(cmd,nmb_blit_buffer_to_texture(slot?*slot:nullptr,sh,o,row,image,size.data(),dh,slice,level,b.data()),"copyFromBuffer:toTexture:");
+ }));
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
                toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image {
  // Blit readback of an IOSurface conservatively forces full RW maintenance (mode=3u) and revokes scanout-only skip for that surface.
  if(![self textures:NB_OBJECTS(s) count:1 writable:true] || ![self buffers:NB_OBJECTS(d) count:1])return;
- if([(NBTexture *)s surface]) {
-  invalidateScanoutSurface([(NBTexture *)s surface]);
-  [self.commandBuffer dropScanoutCandidate:[(NBTexture *)s surface]];
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ NBTexture *__unsafe_unretained st=(NBTexture *)s;
+ if(st->_surface) {
+  invalidateScanoutSurface(st->_surface);
+  [cmd dropScanoutCandidate:st->_surface];
  }
+ NmbTexture *sh=st->_handle;NmbBuffer *dh=((NBBuffer *)d)->_handle;
  const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth};
- ENCODE([self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a.data(),size.data(),[(NBBuffer *)d handle],o,row,image)
-                what:"copyFromTexture:toBuffer:"]);
+ if(!gEncodeThread || onEncodeQueue()){checkEncoderOp(cmd,nmb_blit_texture_to_buffer(_slot?*_slot:nullptr,sh,slice,level,a.data(),size.data(),dh,o,row,image),"copyFromTexture:toBuffer:");return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,cmd,sh,slice,level,a,size,dh,o,row,image](){
+  checkEncoderOp(cmd,nmb_blit_texture_to_buffer(slot?*slot:nullptr,sh,slice,level,a.data(),size.data(),dh,o,row,image),"copyFromTexture:toBuffer:");
+ }));
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
  if(![self textures:NB_OBJECTS(t) count:1 writable:true])return;
- [self.commandBuffer noteSurfaceWrite:(NBTexture *)t];
- // A refusal names the texture's pixel format, type and levels: what decides whether the runtime can filter it.
- const std::string what=[NSString stringWithFormat:@"generateMipmapsForTexture: (pixel format %lu, type %lu, %lu levels)",
-                         (unsigned long)t.pixelFormat,(unsigned long)t.textureType,(unsigned long)t.mipmapLevelCount].UTF8String;
- ENCODE([self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:what.c_str()]);
+ NBCommandBuffer *__unsafe_unretained cmd=_commandBuffer;
+ NBTexture *__unsafe_unretained tex=(NBTexture *)t;
+ if(tex->_surface)cmd->_nativePresentation=YES;
+ NmbTexture *th=tex->_handle;
+ const uint32_t pf=(uint32_t)t.pixelFormat,tt=(uint32_t)tex->_descriptor.type,lv=(uint32_t)tex->_descriptor.levels;
+ auto failMsg=[cmd,pf,tt,lv](){
+  const std::string what=[NSString stringWithFormat:@"generateMipmapsForTexture: (pixel format %u, type %u, %u levels)",pf,tt,lv].UTF8String;
+  checkEncoderOp(cmd,false,what.c_str());
+ };
+ if(!gEncodeThread || onEncodeQueue()){if(!nmb_blit_generate_mipmaps(_slot?*_slot:nullptr,th))failMsg();return;}
+ NmbEncoder *const *slot=_slot;
+ ENCODE_POD(cmd,([slot,th,failMsg](){
+  if(!nmb_blit_generate_mipmaps(slot?*slot:nullptr,th))failMsg();
+ }));
 }
 - (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
 @end
@@ -3752,35 +4194,68 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
  [(id<MTLCommandBuffer>)readback commit];
 }
 
+template<class MakeFn>
+static id beginEncoder(NBCommandBuffer *__unsafe_unretained cb,NBEncoder *encoder,MakeFn &&make,const char *what,bool isCompute=false) {
+ if(__builtin_expect(cb.committed,0)){[cb refuse:[NSString stringWithFormat:@"%s after commit",what]];return nil;}
+ encoder->_commandBuffer=cb;
+ NmbEncoder **slot=allocEncoderSlot(cb);
+ encoder->_slot=slot;
+ if(!gEncodeThread || onEncodeQueue()) {
+  NmbEncoder *h=make();
+  if(__builtin_expect(!h,0))[cb refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
+  *slot=h;
+ } else {
+  using Fn=std::decay_t<MakeFn>;
+  encodeLater([slot,fn=Fn(std::forward<MakeFn>(make)),cb,what]() mutable {
+   NmbEncoder *h=fn();
+   if(__builtin_expect(!h,0))[cb refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
+   *slot=h;
+  },what,__LINE__,__builtin_expect(diagOn(),0)?cb->traceNumber:0);
+ }
+ if(isCompute)cb->_dumpKernels++;
+ if(__builtin_expect(cb->_dumpPending!=nil,0) && cb->_dumpPending.count) {
+  if(!cb->_dumpTargets)cb->_dumpTargets=[NSMutableArray array];
+  [cb->_dumpTargets addObjectsFromArray:cb->_dumpPending];encoder->_dumpEntries=cb->_dumpPending;cb->_dumpPending=nil;
+ }
+ return encoder;
+}
+
 // Retain the surface's colour-space description and serialized-property hash with each sample.
 @implementation NBCommandBuffer
 - (void)noteSurfaceWrite:(NBTexture *)texture {
- if(texture.surface)self.nativePresentation=YES;
+ if(texture && texture->_surface)_nativePresentation=YES;
 }
 // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
 static char kUserDictionaryKey;
 - (id)userDictionary {
- @synchronized(self) {
-  NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
-  if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
-  return dictionary;
- }
+ NBUnfairLockGuard guard(_lock);
+ NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
+ if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
+ return dictionary;
 }
 // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
 - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
 - (instancetype)init {
  if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
- if(self){traceNumber=++gFrameNumber;createdUs=nowUs();if(diagOn()){createCpu=threadCpuUs();createTid=threadIdLow();}earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+ if(self){traceNumber=++gFrameNumber;createdUs=nowUs();if(__builtin_expect(diagOn(),0)){createCpu=threadCpuUs();createTid=threadIdLow();}earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
  return self;
 }
-- (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self disown];nmb_command_buffer_release(_handle);}
+- (void)dealloc {
+ if(!self.committed)encodeDrain();
+ DetailSpan timing(17,(uintptr_t)_handle);
+ [self disown];
+ nmb_command_buffer_release(_handle);
+}
 - (void)noteHostAddress:(const void *)pointer mode:(uint32_t)mode {
  if(!pointer || self->unscopedHostAccess)return;
- const uintptr_t key=(uintptr_t)pointer;
- auto it=self->hostAccess.find(key);
- if(it!=self->hostAccess.end()){it->second|=mode;return;}
- if(self->hostAccess.size()>=64){self->unscopedHostAccess=true;return;}
- self->hostAccess.emplace(key,mode);
+ const uint32_t n=self->hostCount;
+ for(uint32_t i=0;i<n;++i) {
+  if(self->hostPtrs[i]==pointer){self->hostModes[i]|=mode;return;}
+ }
+ if(__builtin_expect(n>=64,0)){self->unscopedHostAccess=true;return;}
+ self->hostPtrs[n]=pointer;
+ self->hostModes[n]=mode;
+ self->hostCount=n+1;
 }
 - (void)dropScanoutCandidate:(IOSurfaceRef)surface {
  if(!surface)return;
@@ -3796,16 +4271,17 @@ static char kUserDictionaryKey;
 // nor has it been read back to CPU, return mode=2u (NativeAdrenoScopedImportScanoutWrite) so the kernel skips
 // per-frame CPU dc civac on the 25 MB scanout surface unless gpu-maint-all=1 or NATIVE_METAL_RW_IMPORTS=1 is set.
 - (uint32_t)scanoutWriteModeForTexture:(NBTexture *)texture attachmentIndex:(unsigned)attachmentIndex {
- if(!isRenderServer() || rwImportsForced() || self.dumpCapture || self.dumpReadback || attachmentIndex>=8 || !texture.surface)
+ if(!isRenderServer() || rwImportsForced() || _dumpCapture || _dumpReadback || attachmentIndex>=8 || !texture->_surface)
   return 3u;
- const bool candidate=texture.isFramebufferOnly || texture.isDrawable ||
-  ((uint64_t)texture.width*(uint64_t)texture.height>=2000000ull && (texture.usage&MTLTextureUsageRenderTarget)!=0);
+ const NmbTextureDescriptor &td=texture->_descriptor;
+ const bool candidate=td.framebuffer_only!=0 || td.is_drawable!=0 ||
+  ((uint64_t)td.width*(uint64_t)td.height>=2000000ull && (td.usage&MTLTextureUsageRenderTarget)!=0);
  if(!candidate)return 3u;
- const uint32_t id=IOSurfaceGetID(texture.surface);
+ const uint32_t id=IOSurfaceGetID(texture->_surface);
  if(!id)return 3u;
- const uint32_t seed=IOSurfaceGetSeed(texture.surface);
+ const uint32_t seed=IOSurfaceGetSeed(texture->_surface);
  {
-  std::lock_guard<std::mutex> lock(gScanoutSurfaceLock);
+  NBUnfairLockGuard lock(gScanoutSurfaceLock);
   auto it=gScanoutSurfaces.find(id);
   if(it!=gScanoutSurfaces.end() && it->second.gpuClean && it->second.seed==seed)
    return 2u;
@@ -3823,12 +4299,12 @@ static char kUserDictionaryKey;
  if(_resourceOwners.count!=before) {
   if([(NBObject *)resource purgeHold:YES])noteLateUse();
   if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
-  if([resource isKindOfClass:[NBBuffer class]]) {
-   NBBuffer *buffer=(NBBuffer *)resource;
+  if(nbIsBuffer(resource)) {
+   NBBuffer *__unsafe_unretained buffer=(NBBuffer *)resource;
    if(const void *addr=bufferHostImportAddress(buffer))[self noteHostAddress:addr mode:3u];
-  } else if([resource isKindOfClass:[NBTexture class]]) {
-   NBTexture *texture=(NBTexture *)resource;
-   if(!texture.surface)if(const void *addr=textureHostImportAddress(texture))[self noteHostAddress:addr mode:3u];
+  } else if(nbIsTexture(resource)) {
+   NBTexture *__unsafe_unretained texture=(NBTexture *)resource;
+   if(!texture->_surface)if(const void *addr=textureHostImportAddress(texture))[self noteHostAddress:addr mode:3u];
   }
  }
 }
@@ -3840,14 +4316,14 @@ static char kUserDictionaryKey;
  [_resourceOwners removeAllObjects];
 }
 - (void)watchTexture:(NBTexture *)texture {
- const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
- const size_t length=(size_t)texture.rowBytes*(size_t)texture.descriptor.height;
+ const uint8_t *bytes=texture->_surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture->_surface):(const uint8_t *)(texture->_buffer?texture->_buffer->_wrapped:nullptr);
+ const size_t length=(size_t)texture->_rowBytes*(size_t)texture->_descriptor.height;
  if(!bytes || !length || length>(1u<<20) || self.committed)return;
  if(!_sampled)_sampled=[NSMutableSet set];
  if([_sampled containsObject:texture])return;
  [_sampled addObject:texture];
- watched.push_back({bytes+texture.offset,length,0,texture.surface!=nullptr,(uint32_t)texture.descriptor.width,
-                    (uint32_t)texture.descriptor.height,(uint32_t)texture.rowBytes});
+ watched.push_back({bytes+texture->_offset,length,0,texture->_surface!=nullptr,(uint32_t)texture->_descriptor.width,
+                    (uint32_t)texture->_descriptor.height,(uint32_t)texture->_rowBytes});
 }
 - (id<MTLCommandQueue>)commandQueue {return (id<MTLCommandQueue>)_queue;}
 - (BOOL)retainedReferences {return YES;}
@@ -3895,42 +4371,25 @@ static char kUserDictionaryKey;
 - (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
 - (CFTimeInterval)GPUStartTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,false):0;}
 - (CFTimeInterval)GPUEndTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,true):0;}
-// An encoder whose runtime half `make` makes, on the encoding thread when that is on. A refused encoder is still an object: its calls
-// fail on the null handle and the buffer completes with an error. RenderBox caches the encoder's IMPs with methodForSelector:, and on
-// nil it called address 0 (i568: WidgetRenderer_Default crashed eight launches running, then hit its open cap and lost the device).
-- (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSString *)what {
- if(self.committed){[self refuse:[what stringByAppendingString:@" after commit"]];return nil;}
- encoder.commandBuffer=self;
- make=[make copy];   // the caller's block literal is on its stack; the encoding thread calls it later
- ENCODE(NmbEncoder *handle=make();
-        if(!handle)[self refuse:[NSString stringWithFormat:@"%@: %@",what,lastError()]];
-        encoder.handle=handle);
- if([encoder isKindOfClass:[NBComputeEncoder class]])_dumpKernels++;
- if(_dumpPending.count) {
-  if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
-  [_dumpTargets addObjectsFromArray:_dumpPending];encoder.dumpEntries=_dumpPending;_dumpPending=nil;
- }
- return encoder;
-}
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
  NmbCommandBuffer *handle=_handle;
- return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
+ return beginEncoder(self,[NBComputeEncoder new],[handle](){return nmb_compute_encoder_new(handle);},"computeCommandEncoder",true);
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
  NmbCommandBuffer *handle=_handle;
  NBComputeEncoder *encoder=[NBComputeEncoder new];encoder.dispatch=type;
- return [self encoder:encoder make:^{return nmb_compute_encoder_with_dispatch(handle,type);} what:@"computeCommandEncoderWithDispatchType"];
+ return beginEncoder(self,encoder,[handle,type](){return nmb_compute_encoder_with_dispatch(handle,type);},"computeCommandEncoderWithDispatchType",true);
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
  gBlits++;encodedWork.blits++;
  NmbCommandBuffer *handle=_handle;
- return [self encoder:[NBBlitEncoder new] make:^{return nmb_blit_encoder_new(handle);} what:@"blitCommandEncoder"];
+ return beginEncoder(self,[NBBlitEncoder new],[handle](){return nmb_blit_encoder_new(handle);},"blitCommandEncoder",false);
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
  NmbRenderPassDescriptor pass={};
  std::vector<SingleSampleCopy> resolveCopies;
  _dumpPasses++;
- if(dumpMaybe(self)) {
+ if(__builtin_expect(dumpMaybe(self),0)) {
   if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
   _dumpPending=[NSMutableArray array];
   for(unsigned i=0;i<8;i++) {
@@ -3959,124 +4418,139 @@ static char kUserDictionaryKey;
   describe(@"stencil",d.stencilAttachment,[NSString stringWithFormat:@" clear %u",d.stencilAttachment.clearStencil]);
   dumpLine(self,line);
  }
- {
-  id<MTLTexture> first=d.colorAttachments[0].texture;
-  if(first) {
-   const uint64_t pixels=(uint64_t)first.width*first.height;
-   gPasses++;gPassPixels+=pixels;encodedWork.passes++;encodedWork.pixels+=pixels;
-   uint64_t seen=gBiggestPass.load();while(pixels>seen && !gBiggestPass.compare_exchange_weak(seen,pixels)){}
-   if(pixels>=2000000)gFullScreenPasses++;
-  }
+ MTLRenderPassColorAttachmentDescriptorArray *colorArray=d.colorAttachments;
+ MTLRenderPassColorAttachmentDescriptor *c0=colorArray[0];
+ id<MTLTexture> first=c0.texture;
+ if(first) {
+  const uint64_t pixels=nbIsTexture((id)first)?((NBTexture *)first)->_descriptor.width*((NBTexture *)first)->_descriptor.height:(uint64_t)first.width*first.height;
+  gPasses++;gPassPixels+=pixels;encodedWork.passes++;encodedWork.pixels+=pixels;
+  uint64_t seen=gBiggestPass.load(std::memory_order_relaxed);
+  while(pixels>seen && !gBiggestPass.compare_exchange_weak(seen,pixels,std::memory_order_relaxed)){}
+  if(pixels>=2000000)gFullScreenPasses++;
  }
  unsigned traceAttachment=0;
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
   const unsigned attachmentIndex=traceAttachment++;
-  if(!a.texture)return true;
-  if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;
-  [self own:texture];[self noteSurfaceWrite:texture];
+  id rawTex=(id)a.texture;
+  if(!rawTex)return true;
+  if(__builtin_expect(!nbIsTexture(rawTex),0))return false;
+  NBTexture *__unsafe_unretained texture=(NBTexture *)rawTex;
+  [self own:rawTex];
+  if(texture->_surface)_nativePresentation=YES;
   const size_t copiesBefore=resolveCopies.size();
-  out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
-  if(a.resolveTexture) {
-   if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
-   NBTexture *resolve=(NBTexture *)a.resolveTexture;
-   [self own:resolve];[self noteSurfaceWrite:resolve];
-   if(resolve.surface) {
-    [_surfaces addObject:resolve];
+  out.texture=texture->_handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
+  id rawResolve=(id)a.resolveTexture;
+  if(rawResolve) {
+   if(__builtin_expect(!nbIsTexture(rawResolve),0))return false;
+   NBTexture *__unsafe_unretained resolve=(NBTexture *)rawResolve;
+   [self own:rawResolve];
+   if(resolve->_surface) {
+    _nativePresentation=YES;
+    recordCommandSurface(self,resolve);
     if(const void *addr=textureHostImportAddress(resolve))
      [self noteHostAddress:addr mode:3u];
    }
-   const bool resolves=a.storeAction==MTLStoreActionMultisampleResolve || a.storeAction==MTLStoreActionStoreAndMultisampleResolve;
+   const bool resolves=out.store==MTLStoreActionMultisampleResolve || out.store==MTLStoreActionStoreAndMultisampleResolve;
    if(singleSample()) {
     if(resolves) {
-     if(a.loadAction!=MTLLoadActionLoad && a.storeAction==MTLStoreActionMultisampleResolve) {
+     if(out.load!=MTLLoadActionLoad && out.store==MTLStoreActionMultisampleResolve) {
       // The source is discarded, so draw into the final attachment directly.
-      out.texture=resolve.handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;
+      out.texture=resolve->_handle;out.level=a.resolveLevel;out.slice=a.resolveSlice;out.depth_plane=a.resolveDepthPlane;
      } else {
       // Load and StoreAndResolve retain the source's contents across passes.
-      const uint64_t width=std::max<uint64_t>(1,texture.width>>a.level),height=std::max<uint64_t>(1,texture.height>>a.level);
+      const uint64_t width=std::max<uint64_t>(1,texture->_descriptor.width>>out.level),height=std::max<uint64_t>(1,texture->_descriptor.height>>out.level);
       const uint64_t layers=d.renderTargetArrayLength?d.renderTargetArrayLength:1;
       for(uint64_t layer=0;layer<layers;layer++)
-       resolveCopies.push_back({texture.handle,resolve.handle,a.level,a.slice+layer,a.resolveLevel,a.resolveSlice+layer,
-          {0,0,a.depthPlane},{0,0,a.resolveDepthPlane},{width,height,1}});
+       resolveCopies.push_back({texture->_handle,resolve->_handle,out.level,out.slice+layer,a.resolveLevel,a.resolveSlice+layer,
+          {0,0,out.depth_plane},{0,0,a.resolveDepthPlane},{width,height,1}});
      }
      out.store=MTLStoreActionStore;
     }
    } else {
-    out.resolve_texture=resolve.handle;out.resolve_level=a.resolveLevel;
+    out.resolve_texture=resolve->_handle;out.resolve_level=a.resolveLevel;
     out.resolve_slice=a.resolveSlice;out.resolve_depth_plane=a.resolveDepthPlane;
    }
   }
-  if(texture.surface) {
-   [_surfaces addObject:texture];
-   const uint32_t mode=(out.texture==texture.handle && out.store!=MTLStoreActionDontCare)
+  if(texture->_surface) {
+   recordCommandSurface(self,texture);
+   const uint32_t mode=(out.texture==texture->_handle && out.store!=MTLStoreActionDontCare)
                        ?[self scanoutWriteModeForTexture:texture attachmentIndex:attachmentIndex]:1u;
    if(const void *addr=textureHostImportAddress(texture))
     [self noteHostAddress:addr mode:mode];
   }
-  if(diagOn()) {
+  if(__builtin_expect(diagOn(),0)) {
    TraceRec rec{};rec.type=16;rec.t0=nowUs();rec.t1=traceNumber;rec.t2=(uintptr_t)out.texture;rec.t3=(uintptr_t)out.resolve_texture;
-   rec.a=_dumpPasses;rec.b=attachmentIndex;rec.c=(uint32_t)out.load|((uint32_t)out.store<<8)|((uint32_t)texture.descriptor.samples<<16);
-   rec.d=(uint32_t)a.texture.pixelFormat;rec.tid=(uint32_t)texture.width;rec.cpu0=texture.height;
-   rec.cpu1=texture.surface?IOSurfaceGetID(texture.surface):0;rec.tid2=(uint32_t)a.texture.sampleCount;tracePush(rec);
+   rec.a=_dumpPasses;rec.b=attachmentIndex;rec.c=(uint32_t)out.load|((uint32_t)out.store<<8)|((uint32_t)texture->_descriptor.samples<<16);
+   rec.d=(uint32_t)(texture->_pvrtc?texture->_pvrtc:texture->_descriptor.format);
+   rec.tid=(uint32_t)texture->_descriptor.width;rec.cpu0=(uint32_t)texture->_descriptor.height;
+   rec.cpu1=texture->_surface?IOSurfaceGetID(texture->_surface):0;rec.tid2=(uint32_t)texture->_descriptor.samples;tracePush(rec);
   }
-  if(freezeWallpaperOn() && attachmentIndex<8) {
+  if(__builtin_expect(freezeWallpaperOn(),0) && attachmentIndex<8) {
    auto output=[&](NBTexture *written) {
-    if(written.surface && written.width*written.height>=2000000 &&
-       (!self.wallpaperOutput || written.width*written.height>self.wallpaperOutput.width*self.wallpaperOutput.height))
+    if(written->_surface && written->_descriptor.width*written->_descriptor.height>=2000000 &&
+       (!self.wallpaperOutput || written->_descriptor.width*written->_descriptor.height>self.wallpaperOutput->_descriptor.width*self.wallpaperOutput->_descriptor.height))
      self.wallpaperOutput=written;
    };
    if(out.store==MTLStoreActionStore || out.store==MTLStoreActionStoreAndMultisampleResolve)
-    output(out.texture==texture.handle?texture:(NBTexture *)a.resolveTexture);
-   if(out.resolve_texture || resolveCopies.size()>copiesBefore)output((NBTexture *)a.resolveTexture);
+    output(out.texture==texture->_handle?texture:(NBTexture *)rawResolve);
+   if(out.resolve_texture || resolveCopies.size()>copiesBefore)output((NBTexture *)rawResolve);
   }
   return true;
  };
  for(unsigned i=0;i<8;i++) {
-  MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
+  MTLRenderPassColorAttachmentDescriptor *c=i==0?c0:colorArray[i];
   if(!attachment(c,pass.colors[i])){[self refuse:@"foreign color attachment"];return nil;}
-  pass.colors[i].clear[0]=c.clearColor.red;pass.colors[i].clear[1]=c.clearColor.green;pass.colors[i].clear[2]=c.clearColor.blue;pass.colors[i].clear[3]=c.clearColor.alpha;
+  if(pass.colors[i].texture && pass.colors[i].load==MTLLoadActionClear) {
+   const MTLClearColor cc=c.clearColor;
+   pass.colors[i].clear[0]=cc.red;pass.colors[i].clear[1]=cc.green;pass.colors[i].clear[2]=cc.blue;pass.colors[i].clear[3]=cc.alpha;
+  }
  }
- if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
- pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
- pass.depth.resolve_filter=d.depthAttachment.depthResolveFilter;pass.stencil.resolve_filter=d.stencilAttachment.stencilResolveFilter;
+ MTLRenderPassDepthAttachmentDescriptor *depthDesc=d.depthAttachment;
+ MTLRenderPassStencilAttachmentDescriptor *stencilDesc=d.stencilAttachment;
+ if(!attachment(depthDesc,pass.depth) || !attachment(stencilDesc,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
+ if(pass.depth.texture){pass.depth.clear[0]=depthDesc.clearDepth;pass.depth.resolve_filter=depthDesc.depthResolveFilter;}
+ if(pass.stencil.texture){pass.stencil.clear[0]=stencilDesc.clearStencil;pass.stencil.resolve_filter=stencilDesc.stencilResolveFilter;}
  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=singleSample() && d.defaultRasterSampleCount?1:d.defaultRasterSampleCount;
  pass.tile_width=d.tileWidth;pass.tile_height=d.tileHeight;pass.imageblock_sample_length=d.imageblockSampleLength;pass.threadgroup_memory_length=d.threadgroupMemoryLength;
- if(d.visibilityResultBuffer) {
-  if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]]){[self refuse:@"foreign visibility result buffer"];return nil;}
-  [self own:d.visibilityResultBuffer];
-  pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
+ if(id vis=(id)d.visibilityResultBuffer) {
+  if(__builtin_expect(!nbIsBuffer(vis),0)){[self refuse:@"foreign visibility result buffer"];return nil;}
+  [self own:vis];
+  pass.visibility=((NBBuffer *)vis)->_handle;
  }
  NmbCommandBuffer *handle=_handle;
- id<MTLRenderCommandEncoder> made=[self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
+ NBRenderEncoder *enc=[NBRenderEncoder new];
+ id<MTLRenderCommandEncoder> made;
+ if(!gEncodeThread || onEncodeQueue()) {
+  made=beginEncoder(self,enc,[handle,&pass](){return nmb_render_encoder_new(handle,&pass);},"renderCommandEncoder",false);
+ } else {
+  const NmbRenderPassDescriptor *passCopy=(const NmbRenderPassDescriptor *)currentEncodeBatch()->copyBytes(&pass,sizeof pass);
+  made=beginEncoder(self,enc,[handle,passCopy](){return nmb_render_encoder_new(handle,passCopy);},"renderCommandEncoder",false);
+ }
  if(made) {
-  ((NBRenderEncoder *)made).resolveCopies=std::move(resolveCopies);
-  id<MTLTexture> t0=d.colorAttachments[0].texture;
-  {
-   // tileWidth and tileHeight: the descriptor's, or Metal's default for the pass's samples (32, and 16 at 4 samples).
-   const NSUInteger samples=t0?t0.sampleCount:(NSUInteger)pass.samples;
-   const uint32_t fallback=samples>=4?16:32;
-   ((NBRenderEncoder *)made)->_tileW=d.tileWidth?(uint32_t)d.tileWidth:fallback;
-   ((NBRenderEncoder *)made)->_tileH=d.tileHeight?(uint32_t)d.tileHeight:fallback;
-  }
-  const uint64_t big=t0 && (uint64_t)t0.width*t0.height>=2000000;
+  if(!resolveCopies.empty())enc->_resolveCopies=std::move(resolveCopies);
+  NBTexture *__unsafe_unretained t0=first && nbIsTexture((id)first)?(NBTexture *)first:nil;
+  const NSUInteger samples=t0?t0->_descriptor.samples:(NSUInteger)pass.samples;
+  const uint32_t fallback=samples>=4?16:32;
+  enc->_tileW=pass.tile_width?(uint32_t)pass.tile_width:fallback;
+  enc->_tileH=pass.tile_height?(uint32_t)pass.tile_height:fallback;
+  const uint64_t t0w=t0?t0->_descriptor.width:0,t0h=t0?t0->_descriptor.height:0;
+  const uint64_t big=t0 && t0w*t0h>=2000000;
   if(big) {
-   NBRenderEncoder *encoder=(NBRenderEncoder *)made;
-   encoder->_targetW=(uint32_t)t0.width;encoder->_targetH=(uint32_t)t0.height;
-   encoder->_scissor[0]=encoder->_scissor[1]=0;encoder->_scissor[2]=encoder->_targetW;encoder->_scissor[3]=encoder->_targetH;
+   enc->_targetW=(uint32_t)t0w;enc->_targetH=(uint32_t)t0h;
+   enc->_scissor[0]=enc->_scissor[1]=0;enc->_scissor[2]=enc->_targetW;enc->_scissor[3]=enc->_targetH;
   }
-  ((NBRenderEncoder *)made).passKey=(t0?(uint64_t)t0.pixelFormat:0)|((uint64_t)d.colorAttachments[0].loadAction<<16)|
-   (uint64_t)([(id)t0 isKindOfClass:[NBTexture class]] && ((NBTexture *)t0).surface?1:0)<<18|big<<19;
+  const uint64_t fmt=t0?(t0->_pvrtc?t0->_pvrtc:t0->_descriptor.format):0;
+  enc->_passKey=fmt|(pass.colors[0].load<<16)|(uint64_t)(t0 && t0->_surface?1:0)<<18|big<<19;
  }
  return made;
 }
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block){NBUnfairLockGuard guard(_lock);[_scheduledHandlers addObject:[block copy]];}}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block){NBUnfairLockGuard guard(_lock);[_completedHandlers addObject:[block copy]];}}
 // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
-- (void)presentDrawable:(id<MTLDrawable>)drawable {self.presentedDrawable=YES;[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {self.presentedDrawable=YES;[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable {_presentedDrawable=YES;[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {_presentedDrawable=YES;[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
- self.presentedDrawable=YES;
+ _presentedDrawable=YES;
  [self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];
 }
 - (void)enqueue {
@@ -4085,11 +4559,20 @@ static char kUserDictionaryKey;
  if(!nmb_command_buffer_enqueue(_handle))[self refuse:[@"enqueue: " stringByAppendingString:lastError()]];
 }
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
- if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
- if(self.committed){[self refuse:@"event encoded after commit"];return;}
- ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
-        if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
-         [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
+ if(__builtin_expect(!nbIsEvent((id)event),0)){[self refuse:@"foreign event"];return;}
+ if(__builtin_expect(self.committed,0)){[self refuse:@"event encoded after commit"];return;}
+ [self own:event];
+ NmbCommandBuffer *ch=_handle;NmbEvent *eh=((NBEvent *)event)->_handle;
+ NBCommandBuffer *__unsafe_unretained cmd=self;
+ if(!gEncodeThread || onEncodeQueue()) {
+  if(!(signal?nmb_command_buffer_signal_event(ch,eh,value):nmb_command_buffer_wait_event(ch,eh,value)))
+   [cmd refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]];
+  return;
+ }
+ ENCODE_POD(cmd,([cmd,ch,eh,value,signal](){
+  if(!(signal?nmb_command_buffer_signal_event(ch,eh,value):nmb_command_buffer_wait_event(ch,eh,value)))
+   [cmd refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]];
+ }));
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:true];}
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
@@ -4097,13 +4580,14 @@ static char kUserDictionaryKey;
 - (void)didSchedule {
  if(isRenderServer())adoptRenderServerThreadPolicy();
  {
-  const uint64_t took=nowUs()-self.committedUs;
-  std::lock_guard<std::mutex> lock(gCommitLock);
-  CommitRecord &r=gCommitRing[self.commitIndex%32];
-  if(r.index==self.commitIndex)r.scheduledUs=took;
+  const uint64_t took=nowUs()-_committedUs;
+  NBUnfairLockGuard lock(gCommitLock);
+  CommitRecord &r=gCommitRing[_commitIndex%32];
+  if(r.index==_commitIndex)r.scheduledUs=took;
  }
  NSArray *handlers;
- @synchronized(self){
+ {
+  NBUnfairLockGuard guard(_lock);
   _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
  }
  void (^run)(void)=^{
@@ -4119,33 +4603,34 @@ static char kUserDictionaryKey;
  DetailCommandScope commandScope(traceNumber);
  if(isRenderServer())adoptRenderServerThreadPolicy();
  traceThread(3);
- frontStage(traceNumber,self.commitIndex,8);
+ frontStage(traceNumber,_commitIndex,8);
  const uint64_t flushed=flushSurfaces(_surfaces);
- frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
+ frontStage(traceNumber,_commitIndex,9,flushed,(uint32_t)_surfaces.count);
  if(_dumpAppIndex) {
   if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
   else dumpWrite("native-metal dump cb %llu: pass snapshots failed: %s\n",(unsigned long long)_dumpAppIndex,self.error.localizedDescription.UTF8String?:"command refused");
   _dumpPassReads=nil;
  }
- if(freezeWallpaperOn() && !self.failedLocally && self.status==MTLCommandBufferStatusCompleted &&
+ if(__builtin_expect(freezeWallpaperOn(),0) && !self.failedLocally && self.status==MTLCommandBufferStatusCompleted &&
     self.wallpaperOutput && encodedWork.draws) {
   std::lock_guard<std::recursive_mutex> guard(gWallpaperLock);
   if(!gWallpaperFrozenCommand) {
    gWallpaperFrozenOutput=self.wallpaperOutput;gWallpaperFrozenCommand=traceNumber;gWallpaperFrozenAt=nowUs();
    GLOG(@"native-metal: wallpaper frozen after completed command %llu surface %u; later GPU commits remain pending",
-        (unsigned long long)traceNumber,IOSurfaceGetID(gWallpaperFrozenOutput.surface));
+        (unsigned long long)traceNumber,IOSurfaceGetID(gWallpaperFrozenOutput->_surface));
   }
  }
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
- frontStage(traceNumber,self.commitIndex,10);
+ frontStage(traceNumber,_commitIndex,10);
+ memset(_recentSurfaces,0,sizeof _recentSurfaces);_recentSurfacesAt=0;
  [_surfaces removeAllObjects];[self disown];
- self->hostAccess.clear();self->unscopedHostAccess=false;self->scanoutCandidates.clear();
+ self->hostCount=0;self->unscopedHostAccess=false;self->scanoutCandidates.clear();
  self.wallpaperOutput=nil;
- @synchronized(gInFlight){[gInFlight removeObject:self];}
+ {NBUnfairLockGuard lock(gInFlightLock);[gInFlight removeObject:self];}
  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
  trimHeldImports(false);
- frontStage(traceNumber,self.commitIndex,11);
+ frontStage(traceNumber,_commitIndex,11);
  // A local refusal never reaches the runtime's completion: its runtime command buffer, which holds every resource its encoders
  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the
  // caller keeps the command buffer object. Every later answer of it is the frontend's (failedLocally).
@@ -4155,7 +4640,8 @@ static char kUserDictionaryKey;
   nmb_command_buffer_release(handle);
  }
  NSArray *completedHandlers;
- @synchronized(self){
+ {
+  NBUnfairLockGuard guard(_lock);
   // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
   if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
@@ -4175,42 +4661,44 @@ static char kUserDictionaryKey;
  // The runtime reports Vulkan's DeviceLost as Metal's code 11 (see -error).
  const bool lost=!self.failedLocally && nmb_command_buffer_metal_error_code(_handle)==11;
  void (^run)(void)=^{
-  frontStage(self->traceNumber,self.commitIndex,12);
+  frontStage(self->traceNumber,self->_commitIndex,12);
   DetailCommandScope commandScope(self->traceNumber);
   for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
-  frontStage(self->traceNumber,self.commitIndex,13);
+  frontStage(self->traceNumber,self->_commitIndex,13);
   dispatch_group_leave(self->_handlers);
   if(lost)endRenderServerAfterGpuLoss();
  };
  dispatch_queue_t queue=_queue.completionQueue;
  if(queue)dispatch_async(queue,run);else run();
- frontStage(traceNumber,self.commitIndex,14);
+ frontStage(traceNumber,_commitIndex,14);
 }
 - (void)commit {
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
- self.committedUs=nowUs();
- if(diagOn()){commitCpu=threadCpuUs();commitTid=threadIdLow();}
+ _committedUs=nowUs();
+ if(__builtin_expect(diagOn(),0)){commitCpu=threadCpuUs();commitTid=threadIdLow();}
  {
-  std::lock_guard<std::mutex> lock(gCommitLock);
+  NBUnfairLockGuard lock(gCommitLock);
   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
-  const uint32_t index=(uint32_t)(gCommits.fetch_add(1)+1);self.commitIndex=index;
+  const uint32_t index=(uint32_t)(gCommits.fetch_add(1)+1);_commitIndex=index;
   CommitRecord &r=gCommitRing[index%32];
-  r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
+  r={};r.index=index;r.committedUs=_committedUs;r.ageUs=_committedUs-createdUs;r.work=encodedWork;
  }
  dispatch_group_enter(_handlers);
  dispatch_group_enter(_schedulingHandlers);
- @synchronized(gInFlight){[gInFlight addObject:self];}
- frontStage(traceNumber,self.commitIndex,2);
- ENCODE([self submit]);
+ {NBUnfairLockGuard lock(gInFlightLock);[gInFlight addObject:self];}
+ frontStage(traceNumber,_commitIndex,2);
+ if(!gEncodeThread || onEncodeQueue()){[self submit];return;}
+ NBCommandBuffer *__unsafe_unretained cmd=self;
+ ENCODE_POD(cmd,([cmd](){[cmd submit];}));
  encodeFlush();
 }
 // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
 - (void)submit {
  DetailCommandScope commandScope(traceNumber);
- frontStage(traceNumber,self.commitIndex,3);
+ frontStage(traceNumber,_commitIndex,3);
  std::unique_lock<std::recursive_mutex> wallpaperLock(gWallpaperLock,std::defer_lock);
- if(freezeWallpaperOn()) {
+ if(__builtin_expect(freezeWallpaperOn(),0)) {
   wallpaperLock.lock();
   if(gWallpaperFrozenCommand) {
    ++gWallpaperParked;
@@ -4220,36 +4708,28 @@ static char kUserDictionaryKey;
   }
   ++gWallpaperAllowed;
  }
- if(self.nativePresentation && !self.encodeFailure && !nmb_command_buffer_native_presentation(_handle))
+ if(_nativePresentation && !self.encodeFailure && !nmb_command_buffer_native_presentation(_handle))
   [self refuse:[@"native presentation: " stringByAppendingString:lastError()]];
  if(!self.encodeFailure) {
-  frontStage(traceNumber,self.commitIndex,4);
+  frontStage(traceNumber,_commitIndex,4);
   const uint64_t flushed=flushSurfaces(_surfaces);
-  frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
-  if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
+  frontStage(traceNumber,_commitIndex,5,flushed,(uint32_t)_surfaces.count);
+  if(__builtin_expect(gLogTextures,0))dumpSurfacesOnce(_surfaces,_resourceOwners);
   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
-  const uint64_t appIndex=self.dumpReadback?0:gAppCommits.fetch_add(1)+1;
+  const uint64_t appIndex=_dumpReadback?0:gAppCommits.fetch_add(1)+1;
   const auto range=dumpRange();
   const bool capture=appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
-  frontStage(traceNumber,self.commitIndex,6);
+  frontStage(traceNumber,_commitIndex,6);
   const TurnipHooks hooks=resolveTurnipHooks();
   bool scopedOk=true;
   if(!self->unscopedHostAccess && hooks.beginScopedSubmit && hooks.endScopedSubmit) {
-   std::vector<const void *> scopedPtrs;
-   std::vector<uint32_t> scopedModes;
-   scopedPtrs.reserve(self->hostAccess.size());
-   scopedModes.reserve(self->hostAccess.size());
-   for(const auto &kv:self->hostAccess) {
-    scopedPtrs.push_back((const void *)kv.first);
-    scopedModes.push_back(kv.second);
-   }
    scopedOk=nmb_command_buffer_set_scoped_host_imports(_handle,
-                                                       scopedPtrs.empty()?nullptr:scopedPtrs.data(),
-                                                       scopedModes.empty()?nullptr:scopedModes.data(),
-                                                       (uint32_t)scopedPtrs.size());
+                                                       self->hostCount?self->hostPtrs:nullptr,
+                                                       self->hostCount?self->hostModes:nullptr,
+                                                       self->hostCount);
   }
   const bool committed=scopedOk &&
                        nmb_command_buffer_on_completed(_handle,completed,context) &&
@@ -4257,12 +4737,12 @@ static char kUserDictionaryKey;
                        nmb_command_buffer_commit(_handle);
   if(committed) {
    if(!self->scanoutCandidates.empty()) {
-    std::lock_guard<std::mutex> lock(gScanoutSurfaceLock);
+    NBUnfairLockGuard lock(gScanoutSurfaceLock);
     if(gScanoutSurfaces.size()>=256)gScanoutSurfaces.clear();
     for(const auto &entry:self->scanoutCandidates)
      gScanoutSurfaces[entry.first]={entry.second,true};
    }
-   frontStage(traceNumber,self.commitIndex,7);
+   frontStage(traceNumber,_commitIndex,7);
    self.submitted=YES;
    if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
    [self fireEarly];return;
@@ -4277,7 +4757,7 @@ static char kUserDictionaryKey;
 - (void)fireEarly {
  if(!earlyEligible || encodedWork.passes==0 || !earlyOn())return;
  NSArray *handlers;
- @synchronized(self){handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
+ {NBUnfairLockGuard guard(_lock);handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
  if(!handlers.count)return;
  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
  dispatch_async(queue,^{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});
@@ -4292,9 +4772,9 @@ static char kUserDictionaryKey;
   gWaitTimeouts++;
   NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
  }
- const uint32_t cpuStart=diagOn()?threadCpuUs():0;
+ const uint32_t cpuStart=__builtin_expect(diagOn(),0)?threadCpuUs():0;
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
- if(diagOn()) {
+ if(__builtin_expect(diagOn(),0)) {
   TraceRec rec={};rec.type=2;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -4308,17 +4788,17 @@ static char kUserDictionaryKey;
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
- const uint32_t cpuStart=diagOn()?threadCpuUs():0;
+ const uint32_t cpuStart=__builtin_expect(diagOn(),0)?threadCpuUs():0;
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
  // Clients using presentsWithTransaction=YES (such as Tungsten/Photos) call waitUntilScheduled and then [drawable present]
  // without presentDrawable:. Without a kernel IOSurface fence, wait for the GPU write itself (ignoring completed handlers so
  // a handler awaiting this thread cannot deadlock) before handing the surface to WindowServer.
- if(!self.failedLocally && !isRenderServer() && self.nativePresentation && !self.presentedDrawable &&
-    !getenv("NATIVE_METAL_NO_TX_SYNC")) {
+ static const bool txSyncOff=getenv("NATIVE_METAL_NO_TX_SYNC")!=nullptr;
+ if(!self.failedLocally && !isRenderServer() && _nativePresentation && !_presentedDrawable && !txSyncOff) {
   if(!nmb_command_buffer_wait_gpu_completed(_handle))
    NBLOG(@"native-metal: transaction surface GPU wait failed: %@",lastError());
  }
- if(diagOn()) {
+ if(__builtin_expect(diagOn(),0)) {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -4328,39 +4808,40 @@ static char kUserDictionaryKey;
 // The scanout client: before it copies an offered frame, the GPU work committed up to then must be done.
 extern "C" void NBWaitInFlight(uint64_t beforeUs) {
  if(!earlyOn())return;
- NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
+ NSArray *pending;{NBUnfairLockGuard lock(gInFlightLock);pending=gInFlight.allObjects;}
  for(NBCommandBuffer *commandBuffer in pending)
-  if(commandBuffer.committed && !commandBuffer.failedLocally && commandBuffer.committedUs<=beforeUs)nmb_command_buffer_wait(commandBuffer.handle,0);
+  if(commandBuffer.committed && !commandBuffer.failedLocally && commandBuffer->_committedUs<=beforeUs)nmb_command_buffer_wait(commandBuffer->_handle,0);
 }
 static void scheduled(void *context) {[(__bridge NBCommandBuffer *)context didSchedule];}
 // The runtime's completion: the command buffer's own reference, taken at commit, is given back here.
 static void completed(void *context) {
  gCompleted++;
  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
- if(iconMetalTrace() && !commandBuffer.failedLocally &&
+ if(__builtin_expect(iconMetalTrace(),0) && !commandBuffer.failedLocally &&
     (commandBuffer->encodedWork.draws || commandBuffer->encodedWork.dispatches)) {
   static std::atomic<unsigned> sampled{0};
   if(sampled.load(std::memory_order_relaxed)<8 && sampled.fetch_add(1,std::memory_order_relaxed)<8) {
    const auto &work=commandBuffer->encodedWork;
    char text[88];
    snprintf(text,sizeof(text),"metal-work cb=%u st=%llu pass=%u draw=%u dispatch=%u px=%llu",
-     (unsigned)commandBuffer.commitIndex,(unsigned long long)nmb_command_buffer_status(commandBuffer.handle),
+     (unsigned)commandBuffer->_commitIndex,(unsigned long long)nmb_command_buffer_status(commandBuffer->_handle),
      work.passes,work.draws,work.dispatches,(unsigned long long)work.pixels);
    iconMetalText(text);
   }
  }
  {
-  const uint64_t took=nowUs()-commandBuffer.committedUs;
+  const uint64_t took=nowUs()-commandBuffer->_committedUs;
   {
    const bool frame=commandBuffer->encodedWork.pixels>=2000000;
    histAdd(frame?gHistFrameGpu:gHistOtherGpu,took);
-   if(frame)histAdd(gHistFrameEncode,commandBuffer.committedUs-commandBuffer->createdUs);
+   if(frame)histAdd(gHistFrameEncode,commandBuffer->_committedUs-commandBuffer->createdUs);
   }
   gTimeEncodeToCommit.count++;gTimeEncodeToCommit.total+=took;
-  uint64_t seen=gTimeEncodeToCommit.slowest.load();while(took>seen && !gTimeEncodeToCommit.slowest.compare_exchange_weak(seen,took)){}
-  std::lock_guard<std::mutex> lock(gCommitLock);
-  CommitRecord &r=gCommitRing[commandBuffer.commitIndex%32];
-  if(r.index==commandBuffer.commitIndex) {
+  uint64_t seen=gTimeEncodeToCommit.slowest.load(std::memory_order_relaxed);
+  while(took>seen && !gTimeEncodeToCommit.slowest.compare_exchange_weak(seen,took,std::memory_order_relaxed)){}
+  NBUnfairLockGuard lock(gCommitLock);
+  CommitRecord &r=gCommitRing[commandBuffer->_commitIndex%32];
+  if(r.index==commandBuffer->_commitIndex) {
    r.callbackUs=took;
    if(diagOn()) {
     traceStartWriter();traceNote(commandBuffer->createTid);
@@ -6439,7 +6920,7 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  {
   // The five most used (pass target, pipeline) format pairs: p target format, s pipeline format, l load action, S an IOSurface, B a screen-size target.
   struct {uint64_t key,n;} top[5]={};
-  {std::lock_guard<std::mutex> lock(gPassFormatLock);
+  {NBUnfairLockGuard lock(gPassFormatLock);
    for(unsigned i=0;i<gPassFormatCount;i++)for(unsigned t=0;t<5;t++)if(gPassFormatRows[i].n>top[t].n){for(unsigned u=4;u>t;u--)top[u]=top[u-1];top[t]={gPassFormatRows[i].key,gPassFormatRows[i].n};break;}}
   for(unsigned t=0;t<5 && top[t].n;t++)
    row("DF p%u s%u l%u %s%s n%llu",(unsigned)(top[t].key&0xffff),(unsigned)(top[t].key>>32),(unsigned)(top[t].key>>16&3),top[t].key>>18&1?"S":"-",
@@ -6458,7 +6939,7 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    (ull)gSurfaceRotations[3].load(),(ull)gSurfaceRotations[4].load());
  }
  {
-  std::lock_guard<std::mutex> lock(gCommitLock);
+  NBUnfairLockGuard lock(gCommitLock);
   const uint32_t newest=(uint32_t)gCommits.load();
   row("%s","Q timing v2: per-buffer API counts; ctc=commit-to-callback; age includes caller idle");
   for(unsigned i=0;i<8;i++) {

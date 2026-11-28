@@ -1,0 +1,423 @@
+diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
+index 2a0066417..630e39f40 100644
+--- a/crates/metal2vulkan/src/lower/access/blob.rs
++++ b/crates/metal2vulkan/src/lower/access/blob.rs
+@@ -137,7 +137,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+     if !is_blob(cx, v)? {
+         return Ok(None);
+     }
+-    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
++    if super::phis::incoming(cx, v)?.is_some_and(|i| i.defined_constant) {
+         return Err(refuse());
+     }
+     Ok(Some(DemoteTy::ArenaOffset))
+diff --git a/crates/metal2vulkan/src/lower/access/handle.rs b/crates/metal2vulkan/src/lower/access/handle.rs
+index 2e62e97c0..e6a65a5c0 100644
+--- a/crates/metal2vulkan/src/lower/access/handle.rs
++++ b/crates/metal2vulkan/src/lower/access/handle.rs
+@@ -415,7 +415,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+     handle_domain(cx, v, class)?;
+     // A phi's incoming constant would need a pointer constant's materialization, which the
+     // emitter's operands do not provide.
+-    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
++    if super::phis::incoming(cx, v)?.is_some_and(|i| i.defined_constant) {
+         return Err(refuse());
+     }
+     if identity_sampler(cx, v) {
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index 4362dd73d..c6b55d638 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -942,6 +942,7 @@ pub(super) fn local_ptr(cx: &SelectCx<'_>, v: Value, home: Home) -> Result<Local
+     };
+     let k = cx.entry.module.consts().get(c).ok_or_else(refuse)?;
+     match (&k.value, home) {
++        (Const::Undef | Const::Poison, Home::Arena(_)) => Ok(LocalPtr::Offset(0)),
+         (Const::GlobalAddr(g), Home::Constant(i))
+             if cx
+                 .memory
+@@ -1013,12 +1014,8 @@ pub(super) fn local_ptr(cx: &SelectCx<'_>, v: Value, home: Home) -> Result<Local
+                 offset32(e.offset)?.wrapping_add(displacement as u32),
+             ))
+         }
+-        // The null pointer (or an undefined one) of an arena that keeps its first word for it.
+-        (Const::Null | Const::Undef | Const::Poison, Home::Arena(arena))
+-            if arena_null(cx, arena) =>
+-        {
+-            Ok(LocalPtr::Offset(0))
+-        }
++        // The null pointer of an arena that keeps its first word for it.
++        (Const::Null, Home::Arena(arena)) if arena_null(cx, arena) => Ok(LocalPtr::Offset(0)),
+         _ => Err(refuse()),
+     }
+ }
+@@ -1044,7 +1041,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+             Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
+             _ => false,
+         };
+-        if i.constant && !null_only {
++        if i.defined_constant && !null_only {
+             return Err(refuse());
+         }
+     }
+diff --git a/crates/metal2vulkan/src/lower/access/phis.rs b/crates/metal2vulkan/src/lower/access/phis.rs
+index ea3baef8a..f9d1a2a9c 100644
+--- a/crates/metal2vulkan/src/lower/access/phis.rs
++++ b/crates/metal2vulkan/src/lower/access/phis.rs
+@@ -32,8 +32,8 @@ pub struct PhiFacts {
+ /// What one pointer phi's incoming values hold.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) struct Incoming {
+-    /// Some incoming value is a constant.
+-    pub(super) constant: bool,
++    /// Some incoming value is a defined constant (neither `undef` nor `poison`).
++    pub(super) defined_constant: bool,
+     /// Some incoming value is a constant other than the null pointer (or an undefined one),
+     /// whatever its space.
+     pub(super) not_null: bool,
+@@ -86,7 +86,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+             continue;
+         }
+         m.tick(1)?;
+-        let mut constant = false;
++        let mut defined_constant = false;
+         let mut not_null = false;
+         let mut fat = None;
+         let mut not_wide = false;
+@@ -94,7 +94,8 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+             m.tick(1)?;
+             let is_const = matches!(x, Value::Const(_));
+             let null = pointer::null_constant(cx, *x);
+-            constant |= is_const;
++            let undef = pointer::undef_constant(cx, *x);
++            defined_constant |= is_const && !undef;
+             not_null |= is_const && !pointer::null_pointer_constant(cx, *x);
+             not_wide |= !null && (is_const || !dynamic::is_wide(cx, *x));
+             if fat.is_none() {
+@@ -115,7 +116,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+         facts.phis.insert(
+             id,
+             Incoming {
+-                constant,
++                defined_constant,
+                 not_null,
+                 fat: fat.unwrap_or(Fat::Plain),
+                 not_wide,
+diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
+index c2cf85d17..59354db4d 100644
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -232,6 +232,15 @@ pub(super) fn null_constant(cx: &SelectCx<'_>, v: Value) -> bool {
+     ) && buffer_space(cx, v)
+ }
+ 
++pub(super) fn undef_constant(cx: &SelectCx<'_>, v: Value) -> bool {
++    let Value::Const(c) = v else { return false };
++    let Some(k) = cx.entry.module.consts().get(c) else {
++        return false;
++    };
++    matches!(k.value, Const::Undef | Const::Poison)
++        && matches!(cx.entry.module.types().get(k.ty), Some(Type::Ptr { .. }))
++}
++
+ /// The feature a handle of `class` is refused as, when no lowering here owns it: as its family
+ /// is for a parameter of that role (`lower::select::param_family`).
+ fn unlowered(class: HandleClass) -> Option<Feature> {
+@@ -614,14 +623,44 @@ pub fn null_operand(
+     null_value(fb, &DemoteTy::FatPtr { wide: false })
+ }
+ 
+-/// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a null
+-/// pointer constant in the phi's representation, else `src`'s value.
++fn undef_source(cx: &EmitCx<'_>, v: ValueId) -> bool {
++    let Some(Value::Const(c)) = cx.plan.values.value(v) else {
++        return false;
++    };
++    let Some(k) = cx.entry.module.consts().get(c) else {
++        return false;
++    };
++    matches!(k.value, Const::Undef | Const::Poison)
++        && matches!(cx.entry.module.types().get(k.ty), Some(Type::Ptr { .. }))
++}
++
++fn undef_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option<SValue>> {
++    match ty {
++        DemoteTy::FatPtr { .. } => null_value(fb, ty),
++        DemoteTy::ArenaOffset => k32(fb, 0).map(Some),
++        DemoteTy::HandleIndex => k32(fb, crate::memory::handles::NULL_HANDLE).map(Some),
++        _ => Ok(None),
++    }
++}
++
++/// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: an undefined
++/// or null pointer constant in the phi's representation, else `src`'s value.
+ pub fn phi_incoming(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     phi: ValueId,
+     src: ValueId,
+ ) -> BResult<SValue> {
++    // Check `undef`/`poison` before `null_thread_source` and `null_source`: a device/constant
++    // `undef` feeding a handle or arena phi must take `undef_value` for the phi's
++    // representation rather than `null_value`.
++    if undef_source(cx, src) {
++        if let Some(ty) = phi_ty(cx, phi) {
++            if let Some(x) = undef_value(fb, &ty)? {
++                return Ok(x);
++            }
++        }
++    }
+     // A null thread pointer into an arena that keeps its first word for null is offset 0
+     // (`memory::plan::ArenaLayout::null_word`); the families whose offsets have no null refuse
+     // a phi with a constant incoming value (`access::local::lowered_pointer`).
+@@ -629,14 +668,7 @@ pub fn phi_incoming(
+         return k32(fb, 0);
+     }
+     if null_source(cx, src) {
+-        let ty = cx
+-            .plan
+-            .phis
+-            .binary_search_by_key(&phi, |(v, _)| *v)
+-            .ok()
+-            .and_then(|i| cx.plan.phis.get(i))
+-            .map(|(_, t)| t.clone());
+-        if let Some(ty) = ty {
++        if let Some(ty) = phi_ty(cx, phi) {
+             if let Some(x) = null_value(fb, &ty)? {
+                 return Ok(x);
+             }
+diff --git a/crates/metal2vulkan/src/tests/engine_arena.rs b/crates/metal2vulkan/src/tests/engine_arena.rs
+index ac7743cf0..578d6ae8a 100644
+--- a/crates/metal2vulkan/src/tests/engine_arena.rs
++++ b/crates/metal2vulkan/src/tests/engine_arena.rs
+@@ -1686,3 +1686,230 @@ fn an_integer_threadgroup_address_outside_the_static_objects_is_refused() {
+         }
+     }
+ }
++
++mod undef_pointer_phi {
++    use super::*;
++
++    #[test]
++    fn threadgroup_phi_with_undef_and_poison_lowers_and_runs() {
++        let globals = "@tg = internal addrspace(3) global [16 x i32] undef, align 4\n\
++             declare void @air.wg.barrier(i32, i32)";
++        let body = r#"  %init = getelementptr inbounds [16 x i32], ptr addrspace(3) @tg, i32 0, i32 %t
++  %seed = add i32 %t, 10
++  store i32 %seed, ptr addrspace(3) %init, align 4
++  tail call void @air.wg.barrier(i32 2, i32 1)
++  %lsb = and i32 %t, 1
++  %even = icmp eq i32 %lsb, 0
++  br i1 %even, label %bb_even, label %bb_odd
++bb_even:
++  %pe = getelementptr inbounds [16 x i32], ptr addrspace(3) @tg, i32 0, i32 %t
++  br label %merge
++bb_odd:
++  %po = getelementptr inbounds [16 x i32], ptr addrspace(3) @tg, i32 0, i32 %t
++  br label %merge
++merge:
++  %p0 = phi ptr addrspace(3) [ %pe, %bb_even ], [ undef, %bb_odd ]
++  %p1 = phi ptr addrspace(3) [ poison, %bb_even ], [ %po, %bb_odd ]
++  br i1 %even, label %use_even, label %use_odd
++use_even:
++  %le = load i32, ptr addrspace(3) %p0, align 4
++  %we = add i32 %le, 100
++  store i32 %we, ptr addrspace(3) %p0, align 4
++  br label %done
++use_odd:
++  %lo = load i32, ptr addrspace(3) %p1, align 4
++  %wo = add i32 %lo, 200
++  store i32 %wo, ptr addrspace(3) %p1, align 4
++  br label %done
++done:
++  %v0 = phi i32 [ %we, %use_even ], [ %wo, %use_odd ]
++  tail call void @air.wg.barrier(i32 2, i32 1)
++  %peer = xor i32 %t, 1
++  %rp = getelementptr inbounds [16 x i32], ptr addrspace(3) @tg, i32 0, i32 %peer
++  %v1 = load i32, ptr addrspace(3) %rp, align 4"#;
++        let Some(bc) = assemble(
++            "tg_phi_undef",
++            &two_word_kernel("tg_phi_undef", globals, body),
++        ) else {
++            return;
++        };
++        let want: Vec<u32> = (0..16u32)
++            .flat_map(|t| {
++                let own = t + 10 + if t & 1 == 0 { 100 } else { 200 };
++                let peer = t ^ 1;
++                let other = peer + 10 + if peer & 1 == 0 { 100 } else { 200 };
++                [own, other]
++            })
++            .collect();
++        for stem in PROFILES {
++            let prof = p(stem);
++            l3(&bc, "tg_phi_undef", &prof, stem);
++            let (plan, m) = typed_module(&bc, "tg_phi_undef", &prof).expect("module");
++            let res = resources(&plan, 0, 32, 16, &[]);
++            assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
++        }
++    }
++
++    #[test]
++    fn threadgroup_select_with_undef_and_poison_lowers_and_runs() {
++        let globals = "@tg = internal addrspace(3) global [16 x i32] undef, align 4";
++        let body = r#"  %p = getelementptr inbounds [16 x i32], ptr addrspace(3) @tg, i32 0, i32 %t
++  %val = add i32 %t, 30
++  store i32 %val, ptr addrspace(3) %p, align 4
++  %lsb = and i32 %t, 1
++  %even = icmp eq i32 %lsb, 0
++  %s0 = select i1 %even, ptr addrspace(3) %p, ptr addrspace(3) undef
++  %s1 = select i1 %even, ptr addrspace(3) poison, ptr addrspace(3) %p
++  br i1 %even, label %bb_even, label %bb_odd
++bb_even:
++  %ve = load i32, ptr addrspace(3) %s0, align 4
++  br label %done
++bb_odd:
++  %vo = load i32, ptr addrspace(3) %s1, align 4
++  br label %done
++done:
++  %v0 = phi i32 [ %ve, %bb_even ], [ %vo, %bb_odd ]
++  %v1 = add i32 %v0, 1"#;
++        let Some(bc) = assemble(
++            "tg_select_undef",
++            &two_word_kernel("tg_select_undef", globals, body),
++        ) else {
++            return;
++        };
++        let want: Vec<u32> = (0..16u32).flat_map(|t| [t + 30, t + 31]).collect();
++        for stem in PROFILES {
++            let prof = p(stem);
++            l3(&bc, "tg_select_undef", &prof, stem);
++            let (plan, m) = typed_module(&bc, "tg_select_undef", &prof).expect("module");
++            let res = resources(&plan, 0, 32, 16, &[]);
++            assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
++        }
++    }
++
++    #[test]
++    fn private_alloca_phi_and_select_with_undef_and_poison_lowers_and_runs() {
++        let body = r#"  %a = alloca [4 x i32], align 4
++  %slot = and i32 %t, 3
++  %p = getelementptr inbounds [4 x i32], ptr %a, i32 0, i32 %slot
++  %val = add i32 %t, 50
++  store i32 %val, ptr %p, align 4
++  %lsb = and i32 %t, 1
++  %even = icmp eq i32 %lsb, 0
++  %sel = select i1 %even, ptr %p, ptr poison
++  br i1 %even, label %bb_even, label %bb_odd
++bb_even:
++  br label %merge
++bb_odd:
++  br label %merge
++merge:
++  %phi = phi ptr [ undef, %bb_even ], [ %p, %bb_odd ]
++  br i1 %even, label %use_even, label %use_odd
++use_even:
++  %ve = load i32, ptr %sel, align 4
++  br label %done
++use_odd:
++  %vo = load i32, ptr %phi, align 4
++  br label %done
++done:
++  %v0 = phi i32 [ %ve, %use_even ], [ %vo, %use_odd ]
++  %v1 = add i32 %v0, 2"#;
++        let Some(bc) = assemble(
++            "priv_phi_undef",
++            &two_word_kernel("priv_phi_undef", "", body),
++        ) else {
++            return;
++        };
++        let want: Vec<u32> = (0..16u32).flat_map(|t| [t + 50, t + 52]).collect();
++        for stem in PROFILES {
++            let prof = p(stem);
++            l3(&bc, "priv_phi_undef", &prof, stem);
++            let (plan, m) = typed_module(&bc, "priv_phi_undef", &prof).expect("module");
++            let res = resources(&plan, 0, 32, 16, &[]);
++            assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
++        }
++    }
++
++    #[test]
++    fn handle_phi_with_undef_and_poison_lowers() {
++        let ir = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
++
++define void @handle_phi_undef(ptr addrspace(1) %out, ptr addrspace(1) %a, ptr addrspace(1) %b, i32 %gid) {
++entry:
++  %lsb = and i32 %gid, 1
++  %even = icmp eq i32 %lsb, 0
++  br i1 %even, label %bb_even, label %bb_odd
++bb_even:
++  br label %merge
++bb_odd:
++  br label %merge
++merge:
++  %t0 = phi ptr addrspace(1) [ %a, %bb_even ], [ undef, %bb_odd ]
++  %t1 = phi ptr addrspace(1) [ poison, %bb_even ], [ %b, %bb_odd ]
++  br i1 %even, label %use_even, label %use_odd
++use_even:
++  %w0 = call i32 @air.get_width_texture_2d(ptr addrspace(1) %t0, i32 0)
++  br label %done
++use_odd:
++  %w1 = call i32 @air.get_width_texture_2d(ptr addrspace(1) %t1, i32 0)
++  br label %done
++done:
++  %w = phi i32 [ %w0, %use_even ], [ %w1, %use_odd ]
++  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %gid
++  store i32 %w, ptr addrspace(1) %p, align 4
++  ret void
++}
++
++!air.kernel = !{!0}
++!air.version = !{!7}
++!air.language_version = !{!8}
++!0 = !{ptr @handle_phi_undef, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5, !6}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"a"}
++!5 = !{i32 2, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"b"}
++!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
++!7 = !{i32 2, i32 8, i32 0}
++!8 = !{!"Metal", i32 4, i32 0, i32 0}
++"#;
++        let Some(bc) = assemble("handle_phi_undef", ir) else {
++            return;
++        };
++        for stem in PROFILES {
++            let prof = p(stem);
++            l3(&bc, "handle_phi_undef", &prof, stem);
++        }
++    }
++
++    #[test]
++    fn null_in_threadgroup_phi_stays_refused_while_private_uses_null_word() {
++        let globals = "@tg = internal addrspace(3) global [16 x i32] undef, align 4";
++        let tg_body = r#"  %p = getelementptr inbounds [16 x i32], ptr addrspace(3) @tg, i32 0, i32 %t
++  store i32 %t, ptr addrspace(3) %p, align 4
++  %even = icmp eq i32 %t, 0
++  br i1 %even, label %bb_even, label %bb_odd
++bb_even:
++  br label %merge
++bb_odd:
++  br label %merge
++merge:
++  %phi = phi ptr addrspace(3) [ %p, %bb_even ], [ null, %bb_odd ]
++  %v0 = load i32, ptr addrspace(3) %phi, align 4
++  %v1 = add i32 %v0, 1"#;
++        let Some(bc) = assemble("tg_phi_null", &two_word_kernel("tg_phi_null", globals, tg_body)) else {
++            return;
++        };
++        for stem in PROFILES {
++            match compile(&bc, "tg_phi_null", &p(stem)) {
++                Err(Error::Unsupported(u)) => {
++                    assert_eq!(u.feature, Feature::Lowering(LowerFamily::Access), "{stem}");
++                    assert_eq!(u.needs, Needs::NotImplemented, "{stem}");
++                }
++                other => panic!("{stem}: expected refusal, got {other:?}"),
++            }
++        }
++    }
++}

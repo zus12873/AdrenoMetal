@@ -17,6 +17,7 @@
 #include <IOKit/IOKitLib.h>
 #include <atomic>
 #include <objc/runtime.h>
+#include <os/lock.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -97,18 +98,24 @@ static BOOL setBothGPUPriorities(id self, SEL, NSUInteger priority, NSUInteger b
     return YES;
 }
 
+struct UnfairLockGuard {
+    os_unfair_lock *lock;
+    explicit UnfairLockGuard(os_unfair_lock &l) : lock(&l) { os_unfair_lock_lock(lock); }
+    ~UnfairLockGuard() { os_unfair_lock_unlock(lock); }
+};
+
 // IOGPUMetalCommandBuffer's userDictionary: MPS keeps its per-buffer state in it (a nil one lost it and crashed WindowServer's effects).
 static char kUserDictionaryKey;
+static os_unfair_lock gUserDictionaryLock = OS_UNFAIR_LOCK_INIT;
 static id userDictionary(id self, SEL)
 {
-    @synchronized(self) {
-        NSMutableDictionary *dictionary = objc_getAssociatedObject(self, &kUserDictionaryKey);
-        if (!dictionary) {
-            dictionary = [NSMutableDictionary dictionary];
-            objc_setAssociatedObject(self, &kUserDictionaryKey, dictionary, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        return dictionary;
+    UnfairLockGuard guard(gUserDictionaryLock);
+    NSMutableDictionary *dictionary = objc_getAssociatedObject(self, &kUserDictionaryKey);
+    if (!dictionary) {
+        dictionary = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(self, &kUserDictionaryKey, dictionary, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    return dictionary;
 }
 
 // MPSCore's MPSDevice::GetMPSDevice reads the core count for every Apple GPU family; the Adreno's shader processors count as eight.
@@ -116,21 +123,21 @@ static NSUInteger gpuCoreCount(id, SEL) { return 8; }
 
 // _MTLFunction's bitCodeHash, a 32-byte digest the stitched-library path hashes: the function's name and a per-process serial.
 static char kBitCodeHashKey;
+static os_unfair_lock gBitCodeHashLock = OS_UNFAIR_LOCK_INIT;
 static const void *bitCodeHash(id self, SEL)
 {
-    @synchronized(self) {
-        NSData *hash = objc_getAssociatedObject(self, &kBitCodeHashKey);
-        if (!hash) {
-            static std::atomic<uint64_t> serial;
-            NSString *text = [NSString stringWithFormat:@"%@#%llu", [self valueForKey:@"name"], (unsigned long long)++serial];
-            NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
-            NSMutableData *digest = [NSMutableData dataWithLength:CC_SHA256_DIGEST_LENGTH];
-            CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, (unsigned char *)digest.mutableBytes);
-            hash = digest;
-            objc_setAssociatedObject(self, &kBitCodeHashKey, hash, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        return hash.bytes;
+    UnfairLockGuard guard(gBitCodeHashLock);
+    NSData *hash = objc_getAssociatedObject(self, &kBitCodeHashKey);
+    if (!hash) {
+        static std::atomic<uint64_t> serial;
+        NSString *text = [NSString stringWithFormat:@"%@#%llu", [self valueForKey:@"name"], (unsigned long long)++serial];
+        NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+        NSMutableData *digest = [NSMutableData dataWithLength:CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, (unsigned char *)digest.mutableBytes);
+        hash = digest;
+        objc_setAssociatedObject(self, &kBitCodeHashKey, hash, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    return hash.bytes;
 }
 
 struct MethodSpec {

@@ -386,7 +386,9 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                 writeCurrent(current, doneKey);
                 native_prime_compiling = 1;
                 bool ok = false;
+#if __EXCEPTIONS
                 @try {
+#endif
                     if (type == MTLFunctionTypeKernel) {
                         ++kernels;
                         ok = [device newComputePipelineStateWithFunction:function error:&error] != nil;
@@ -426,9 +428,11 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                             else {ok = false; error = half;}
                         }
                     }
+#if __EXCEPTIONS
                 } @catch (NSException *exception) {
                     ok = false;
                 }
+#endif
                 native_prime_compiling = 0;
                 appendLine(ok ? functionsPath : refusedPath, ok ? doneKey : attemptKey);
                 ok ? ++made : ++refused;
