@@ -32,6 +32,9 @@
 #include <sys/mman.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
@@ -359,6 +362,7 @@ extern "C" void NBTraceSwap(uint64_t offered,uint64_t copied,uint64_t completed,
  traceStartWriter();
 }
 static void traceNote(uint32_t tid) {
+ if(!diagOn() || !tid)return;
  static std::atomic<uint32_t> seen[64];
  for(unsigned i=0;i<64;i++){uint32_t v=seen[i].load();if(v==tid)return;if(!v){uint32_t zero=0;if(seen[i].compare_exchange_strong(zero,tid))break;if(seen[i].load()==tid)return;}}
  TraceRec rec={};rec.type=4;rec.tid=tid;pthread_getname_np(pthread_self(),(char *)&rec.t0,24);tracePush(rec);
@@ -1182,26 +1186,106 @@ NB_RESOURCE_SPI
 // and its retained surface prevent object/address reuse during a hit. A new
 // mapping, allocation identity or size needs a separate import; ordinary
 // caller-owned no-copy buffers do not enter this cache.
-static NSMapTable<NSValue *,NBBuffer *> *gSurfaceImports;
+struct SurfaceImportKey {
+ uint64_t identity;
+ uint64_t address;
+ uint64_t bytes;
+ bool operator==(const SurfaceImportKey &other) const noexcept {
+  return identity==other.identity && address==other.address && bytes==other.bytes;
+ }
+};
+struct SurfaceImportKeyHash {
+ size_t operator()(const SurfaceImportKey &k) const noexcept {
+  uint64_t h=k.identity*0x9e3779b97f4a7c15ull;
+  h^=k.address+0x9e3779b97f4a7c15ull+(h<<6)+(h>>2);
+  h^=k.bytes+0x9e3779b97f4a7c15ull+(h<<6)+(h>>2);
+  return (size_t)h;
+ }
+};
+struct WeakSurfaceImport {
+ __weak NBBuffer *buffer=nil;
+};
 static std::mutex gSurfaceImportLock;
 // Core Animation makes a texture of each window surface at every frame and drops it when the frame completes, so the weak table
 // lost the import between frames and each frame imported every surface again (allocate, map, free). As Metal keeps a surface's GPU
 // mapping for as long as the surface lives, an import stays held while anything else in this process still retains its surface (the
-// import's own retain is the only one left once the surface is gone), and everything held goes back when the system reports memory
-// pressure. No count or age limit: held imports whose surface is gone are let go at the next import, at every command buffer's
-// completion and on memory pressure (native_bridge_metal_trim_surface_imports).
+// import's own retain is the only one left once the surface is gone), and in the render server across short frame-to-frame
+// IOSurfaceRef wrapper rotations (bounded to 2.0 s and 64 MiB), while everything held goes back immediately on memory pressure.
 #include <map>
 #include <tuple>
-struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;};
-// Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
-static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
-static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
-// Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains, or every
-// one when `all`.
-static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
+struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;uint64_t lastUsedUs;size_t bytes;};
+// Under gSurfaceImportLock. Never destroyed: a completion thread may still trim them while the process exits.
+static auto &gSurfaceImports=*new std::unordered_map<SurfaceImportKey,WeakSurfaceImport,SurfaceImportKeyHash>;
+static auto &gHeldImports=*new std::unordered_map<SurfaceImportKey,HeldImport,SurfaceImportKeyHash>;
+static size_t gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
+static std::atomic<uint64_t> gLastImportPruneUs{0};
+static constexpr uint64_t kImportGraceWindowUs=2000000ull;
+static constexpr size_t kImportGraceMaxBytes=64ull<<20;
+static constexpr uint64_t kImportPruneIntervalUs=500000ull;
+static bool surfaceImportGraceOn() {
+ static const bool on=[]{
+  if(const char *v=getenv("NATIVE_METAL_IMPORT_GRACE"))return strcmp(v,"0")!=0;
+  return isRenderServer();
+ }();
+ return on;
+}
+static bool shouldRunImportPrune(uint64_t now) {
+ uint64_t last=gLastImportPruneUs.load(std::memory_order_relaxed);
+ if(last && now>=last && now-last<kImportPruneIntervalUs)return false;
+ return gLastImportPruneUs.compare_exchange_strong(last,now,std::memory_order_relaxed);
+}
+// Drops (into `gone`, released by the caller outside the lock) held imports whose surface only the import still retains (past the
+// render server's bounded wrapper-rotation grace window unless `!allowGrace`), or every one when `all`.
+static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone,uint64_t now=0,bool allowGrace=true) {
+ if(all) {
+  for(auto &entry:gHeldImports)gone.push_back(entry.second.buffer);
+  gHeldImports.clear();
+  gLastImportPruneUs.store(0,std::memory_order_relaxed);
+  return;
+ }
+ const bool grace=allowGrace && surfaceImportGraceOn();
+ if(!grace) {
+  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
+   if(CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
+   else ++it;
+  }
+  return;
+ }
+ if(!now)now=nowUs();
+ size_t graceBytes=0;
  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
-  if(all || CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
-  else ++it;
+  if(CFGetRetainCount(it->second.surface)>1){++it;continue;}
+  const uint64_t age=now>=it->second.lastUsedUs?now-it->second.lastUsedUs:0;
+  if(age>=kImportGraceWindowUs || it->second.bytes>kImportGraceMaxBytes) {
+   gone.push_back(it->second.buffer);
+   it=gHeldImports.erase(it);
+  } else {
+   graceBytes+=it->second.bytes;
+   ++it;
+  }
+ }
+ if(graceBytes>kImportGraceMaxBytes) {
+  struct GraceEntry {SurfaceImportKey key;uint64_t lastUsedUs;size_t bytes;};
+  std::vector<GraceEntry> candidates;
+  candidates.reserve(gHeldImports.size());
+  graceBytes=0;
+  for(const auto &kv:gHeldImports) {
+   if(CFGetRetainCount(kv.second.surface)<=1) {
+    candidates.push_back({kv.first,kv.second.lastUsedUs,kv.second.bytes});
+    graceBytes+=kv.second.bytes;
+   }
+  }
+  std::sort(candidates.begin(),candidates.end(),
+            [](const GraceEntry &a,const GraceEntry &b){return a.lastUsedUs<b.lastUsedUs;});
+  for(const GraceEntry &c:candidates) {
+   if(graceBytes<=kImportGraceMaxBytes)break;
+   auto it=gHeldImports.find(c.key);
+   if(it!=gHeldImports.end()) {
+    graceBytes=graceBytes>it->second.bytes?graceBytes-it->second.bytes:0;
+    gone.push_back(it->second.buffer);
+    gHeldImports.erase(it);
+   }
+  }
  }
 }
 struct ScanoutSurfaceState {
@@ -1226,13 +1310,21 @@ static void invalidateScanoutSurface(IOSurfaceRef surface) {
  std::lock_guard<std::mutex> lock(gScanoutSurfaceLock);
  gScanoutSurfaces.erase(id);
 }
-static void trimHeldImports(bool all) {
+static void trimHeldImports(bool all,bool immediate=false) {
+ if(!all && !immediate && surfaceImportGraceOn()) {
+  const uint64_t now=nowUs();
+  if(!shouldRunImportPrune(now))return;
+  std::vector<NBBuffer *> gone;
+  {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(false,gone,now,true);}
+  gone.clear();
+  return;
+ }
  std::vector<NBBuffer *> gone;
- {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,gone);}
+ {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,gone,0,!immediate);}
  if(all){std::lock_guard<std::mutex> lock(gScanoutSurfaceLock);gScanoutSurfaces.clear();}
  gone.clear();   // the imports' last frontend references go here, outside the lock
 }
-extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false);}
+extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false,true);}
 // The system's memory pressure events this process got, for the telemetry's PE row: [0] warnings, [1] critical ones, [2] the blocks
 // the runtime gave back at them.
 static std::atomic<uint64_t> gPressureEvents[3];
@@ -1300,34 +1392,50 @@ static void watchImportPressure() {
 // The entry records the surface object the import itself retains, never the caller's: a hit may come with another object for the same
 // surface, which nothing here retains, and a later prune read its retain count after the caller freed it (backboardd died on the isa
 // authentication inside CFGetRetainCount, called from pruneHeldImports at a command buffer's completion).
-static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
- pruneHeldImports(false,gone);
- gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
+static void holdImport(const SurfaceImportKey &key,NBBuffer *buffer,size_t bytes,std::vector<NBBuffer *> &gone) {
+ const uint64_t now=nowUs();
+ HeldImport &entry=gHeldImports[key];
+ if(entry.buffer && entry.buffer!=buffer)gone.push_back(entry.buffer);
+ entry.buffer=buffer;
+ entry.surface=buffer.importedSurface;
+ entry.lastUsedUs=now;
+ entry.bytes=bytes;
+ if(!surfaceImportGraceOn() || shouldRunImportPrune(now))
+  pruneHeldImports(false,gone,now,true);
 }
 static bool rwImportsForced() {
  static const bool forced=[]{const char *v=getenv("NATIVE_METAL_RW_IMPORTS");return v && !strcmp(v,"1");}();
  return forced;
 }
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes,bool writable) {
- struct Key {uint64_t identity,address,bytes;};
- const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
- NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
+ const SurfaceImportKey key={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
+ const bool cacheable=key.identity!=0;
  watchImportPressure();
  std::vector<NBBuffer *> gone;   // declared before the lock: released after it
  std::unique_lock<std::mutex> lock(gSurfaceImportLock);
- if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
  retry:
- NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
+ NBBuffer *buffer=nil;
+ if(cacheable) {
+  auto heldIt=gHeldImports.find(key);
+  if(heldIt!=gHeldImports.end()) {
+   buffer=heldIt->second.buffer;
+  } else {
+   auto weakIt=gSurfaceImports.find(key);
+   if(weakIt!=gSurfaceImports.end()) {
+    buffer=weakIt->second.buffer;
+    if(!buffer)gSurfaceImports.erase(weakIt);
+   }
+  }
+ }
  if(buffer) {
   if(!writable || buffer.importPermissions==3u) {
-   if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);
+   if(cacheable)holdImport(key,buffer,bytes,gone);
    return buffer;
   }
   // An earlier read-only IO-coherent import exists while a writable view is now requested: release our cached hold before creating a writable one.
-  if(key) {
-   [gSurfaceImports removeObjectForKey:key];
-   const auto tupleKey=std::make_tuple(value.identity,value.address,value.bytes);
-   auto it=gHeldImports.find(tupleKey);
+  if(cacheable) {
+   gSurfaceImports.erase(key);
+   auto it=gHeldImports.find(key);
    if(it!=gHeldImports.end()){gone.push_back(it->second.buffer);gHeldImports.erase(it);}
   }
   gone.push_back(buffer);
@@ -1348,15 +1456,17 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes,bool
  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;
  buffer.importedSurface=surface;buffer.importPermissions=useReadOnly?1u:3u;
  invalidateScanoutSurface(surface);
- if(key) {
+ if(cacheable) {
   // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
-  if(gSurfaceImports.count>=gSurfaceImportsPruned) {
-   for(NSValue *old in gSurfaceImports.keyEnumerator.allObjects)
-    if(![gSurfaceImports objectForKey:old])[gSurfaceImports removeObjectForKey:old];
-   gSurfaceImportsPruned=MAX(gSurfaceImports.count*2,(NSUInteger)64);
+  if(gSurfaceImports.size()>=gSurfaceImportsPruned) {
+   for(auto it=gSurfaceImports.begin();it!=gSurfaceImports.end();) {
+    if(!it->second.buffer)it=gSurfaceImports.erase(it);
+    else ++it;
+   }
+   gSurfaceImportsPruned=std::max<size_t>(gSurfaceImports.size()*2,64);
   }
-  [gSurfaceImports setObject:buffer forKey:key];
-  holdImport(value.identity,value.address,value.bytes,buffer,gone);
+  gSurfaceImports[key].buffer=buffer;
+  holdImport(key,buffer,bytes,gone);
  }
  return buffer;
 }
@@ -2301,6 +2411,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  std::unordered_map<uintptr_t,uint32_t> hostAccess;
  bool unscopedHostAccess;
  std::vector<std::pair<uint32_t,uint32_t>> scanoutCandidates;
+ const void *_recentOwned[4];
+ uint32_t _recentOwnedAt;
 }
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
@@ -3403,10 +3515,14 @@ static bool threadFixedPriority(thread_t thread) {
  return thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&ext,&count,&getDefault)==KERN_SUCCESS && !ext.timeshare;
 }
 static bool onRenderServerThread() {
+ static thread_local int8_t tRenderServerThread=0;
+ if(tRenderServerThread!=0)return tRenderServerThread>0;
  char name[64]={};pthread_getname_np(pthread_self(),name,sizeof name);
- if(!strncmp(name,"com.apple.coreanimation",23) || !strcmp(name,"ws_main_thread") ||
-    !strncmp(name,"ca.display.",11) || strstr(name,"RenderServer")!=nullptr)return true;
- return nativeIsRenderServer() && threadFixedPriority(pthread_mach_thread_np(pthread_self()));
+ const bool match=!strncmp(name,"com.apple.coreanimation",23) || !strcmp(name,"ws_main_thread") ||
+                  !strncmp(name,"ca.display.",11) || strstr(name,"RenderServer")!=nullptr ||
+                  (nativeIsRenderServer() && threadFixedPriority(pthread_mach_thread_np(pthread_self())));
+ tRenderServerThread=match?1:-1;
+ return match;
 }
 extern "C" void NBWaitInFlight(uint64_t beforeUs);
 // ---- NATIVE_METAL_DUMP_CB ----
@@ -3654,7 +3770,7 @@ static char kUserDictionaryKey;
 - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
 - (instancetype)init {
  if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
- if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+ if(self){traceNumber=++gFrameNumber;createdUs=nowUs();if(diagOn()){createCpu=threadCpuUs();createTid=threadIdLow();}earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
  return self;
 }
 - (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self disown];nmb_command_buffer_release(_handle);}
@@ -3698,22 +3814,28 @@ static char kUserDictionaryKey;
  return 3u;
 }
 - (void)own:(id)resource {
+ if(!resource)return;
+ const void *raw=(__bridge const void *)resource;
+ if(raw==_recentOwned[0] || raw==_recentOwned[1] || raw==_recentOwned[2] || raw==_recentOwned[3])return;
+ _recentOwned[_recentOwnedAt++&3u]=raw;
  const NSUInteger before=_resourceOwners.count;
  [_resourceOwners addObject:resource];
  if(_resourceOwners.count!=before) {
   if([(NBObject *)resource purgeHold:YES])noteLateUse();
   if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
- }
- if([resource isKindOfClass:[NBBuffer class]]) {
-  NBBuffer *buffer=(NBBuffer *)resource;
-  if(const void *addr=bufferHostImportAddress(buffer))[self noteHostAddress:addr mode:3u];
- } else if([resource isKindOfClass:[NBTexture class]]) {
-  NBTexture *texture=(NBTexture *)resource;
-  if(!texture.surface)if(const void *addr=textureHostImportAddress(texture))[self noteHostAddress:addr mode:3u];
+  if([resource isKindOfClass:[NBBuffer class]]) {
+   NBBuffer *buffer=(NBBuffer *)resource;
+   if(const void *addr=bufferHostImportAddress(buffer))[self noteHostAddress:addr mode:3u];
+  } else if([resource isKindOfClass:[NBTexture class]]) {
+   NBTexture *texture=(NBTexture *)resource;
+   if(!texture.surface)if(const void *addr=textureHostImportAddress(texture))[self noteHostAddress:addr mode:3u];
+  }
  }
 }
 // The resources go: the command buffer completed, was refused, or was released without a commit.
 - (void)disown {
+ memset(_recentOwned,0,sizeof _recentOwned);
+ _recentOwnedAt=0;
  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
  [_resourceOwners removeAllObjects];
 }
@@ -4068,7 +4190,7 @@ static char kUserDictionaryKey;
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
  self.committedUs=nowUs();
- commitCpu=threadCpuUs();commitTid=threadIdLow();
+ if(diagOn()){commitCpu=threadCpuUs();commitTid=threadIdLow();}
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
@@ -4170,9 +4292,9 @@ static char kUserDictionaryKey;
   gWaitTimeouts++;
   NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
  }
- const uint32_t cpuStart=threadCpuUs();
+ const uint32_t cpuStart=diagOn()?threadCpuUs():0;
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
- {
+ if(diagOn()) {
   TraceRec rec={};rec.type=2;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -4186,7 +4308,7 @@ static char kUserDictionaryKey;
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
- const uint32_t cpuStart=threadCpuUs();
+ const uint32_t cpuStart=diagOn()?threadCpuUs():0;
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
  // Clients using presentsWithTransaction=YES (such as Tungsten/Photos) call waitUntilScheduled and then [drawable present]
  // without presentDrawable:. Without a kernel IOSurface fence, wait for the GPU write itself (ignoring completed handlers so
@@ -4196,7 +4318,7 @@ static char kUserDictionaryKey;
   if(!nmb_command_buffer_wait_gpu_completed(_handle))
    NBLOG(@"native-metal: transaction surface GPU wait failed: %@",lastError());
  }
- {
+ if(diagOn()) {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -4240,7 +4362,7 @@ static void completed(void *context) {
   CommitRecord &r=gCommitRing[commandBuffer.commitIndex%32];
   if(r.index==commandBuffer.commitIndex) {
    r.callbackUs=took;
-   {
+   if(diagOn()) {
     traceStartWriter();traceNote(commandBuffer->createTid);
     if(commandBuffer->commitTid!=commandBuffer->createTid)traceNote(commandBuffer->commitTid);
     TraceRec rec={};rec.type=1;rec.idx=r.index;rec.t0=commandBuffer->createdUs;rec.t1=r.committedUs;rec.t2=r.scheduledUs>=0?r.committedUs+(uint64_t)r.scheduledUs:0;
@@ -5554,10 +5676,30 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
 static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
 static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
 static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+static std::atomic<uintptr_t> gCallerRenderBoxCache[256];
 static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
  if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
-  Dl_info caller;
-  if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
+  const void *ret=__builtin_return_address(0);
+#if __has_feature(ptrauth_calls)
+  ret=ptrauth_strip(ret,ptrauth_key_return_address);
+#endif
+  const uintptr_t pc=(uintptr_t)ret;
+  if((pc&3u)==0) {
+   const uintptr_t base=pc&~uintptr_t(3);
+   std::atomic<uintptr_t> &slot=gCallerRenderBoxCache[((pc>>2)^(pc>>10))&255u];
+   const uintptr_t entry=slot.load(std::memory_order_relaxed);
+   if((entry&~uintptr_t(3))==base && (entry&3u)!=0) {
+    if((entry&3u)==1u)return NO;
+    return gFamilyAnswer(self,_cmd,family);
+   }
+   Dl_info caller{};
+   const bool isRenderBox=dladdr(ret,&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/");
+   slot.store(base|(isRenderBox?1u:2u),std::memory_order_relaxed);
+   if(isRenderBox)return NO;
+   return gFamilyAnswer(self,_cmd,family);
+  }
+  Dl_info caller{};
+  if(dladdr(ret,&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
  }
  return gFamilyAnswer(self,_cmd,family);
 }
